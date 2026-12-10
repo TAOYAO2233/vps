@@ -45,6 +45,7 @@ pub enum StopInitiation {
 #[derive(Debug, Clone, Default)]
 pub struct StopCompletionReport {
     /// 发起时是否存在待停止任务
+    #[allow(dead_code)]
     pub had_tasks: bool,
     /// 已确认完全退出并完成清理的独占任务 `(任务名, 退出摘要)`
     pub stopped_exclusive: Option<(String, ExclusiveStopSummary)>,

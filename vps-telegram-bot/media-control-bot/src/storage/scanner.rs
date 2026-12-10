@@ -55,6 +55,7 @@ impl DirListing {
 /// 扫描目录，返回子目录和视频文件列表（含大小）。
 ///
 /// 若提供安全根边界，请优先调用 [`scan_directory_within`] 以过滤指向边界外的符号链接。
+#[allow(dead_code)]
 pub fn scan_directory(dir: &Path) -> Result<DirListing> {
     scan_directory_within(dir, dir)
 }

@@ -77,6 +77,7 @@ pub fn build_dispatcher(
 }
 
 /// Bot 命令枚举，使用 `teloxide::macros::BotCommands` 自动生成命令列表。
+#[allow(unreachable_code)]
 #[derive(teloxide::macros::BotCommands, Clone)]
 #[command(rename_rule = "lowercase", description = "VPS 多媒体主控面板命令列表")]
 pub enum BotCommand {

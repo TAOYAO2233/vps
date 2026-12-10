@@ -559,7 +559,7 @@ enum ChunkPutOutcome {
 }
 
 /// 协议核心执行引擎（支持注入自定义 HTTP Connector 与 Token 提供器，供离线协议级单元测试验证）。
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn execute_resumable_upload<C, TokenFn, TokenFut, ProgFn, SessFn, SessFut>(
     client: &Client<C, Body>,
     file_path: &Path,

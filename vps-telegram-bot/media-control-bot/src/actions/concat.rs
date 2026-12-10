@@ -410,7 +410,6 @@ async fn do_concat_inner(
     }
 
     let mut failed_seg_indices: Vec<usize> = Vec::new();
-    let mut last_failure_diag: Option<SegmentFailureDiag> = None;
 
     for (idx, (seg_path, seg_probe)) in probed_segments.iter().enumerate() {
         if *cancel_rx.borrow() {
@@ -480,13 +479,6 @@ async fn do_concat_inner(
                 idx + 1,
                 verify_reason
             ));
-            last_failure_diag = Some(SegmentFailureDiag {
-                segment_index: idx + 1,
-                filename: seg_name,
-                last_progress_secs: step.last_progress_secs,
-                verify_reason,
-                stderr_summary: step.stderr_summary,
-            });
         }
     }
 
@@ -565,7 +557,7 @@ async fn do_concat_inner(
     };
 
     failed_seg_indices.clear();
-    last_failure_diag = None;
+    let mut last_failure_diag: Option<SegmentFailureDiag> = None;
 
     for idx in indices_for_2b {
         if *cancel_rx.borrow() {

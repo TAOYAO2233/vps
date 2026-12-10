@@ -176,6 +176,7 @@ impl TrashStore {
         Ok(entry)
     }
 
+    #[allow(dead_code)]
     pub fn move_to_trash(&self, original: &Path) -> Result<TrashEntry> {
         let guard = PathGuard::new(self.base_dir.clone());
         let source = guard.assert_regular_file_no_symlink(original)?;
