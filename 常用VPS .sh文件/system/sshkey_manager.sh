@@ -12,6 +12,7 @@ KEY_TMP_DIR=''
 KEY_BACKUP_DIR=''
 KEY_DEST=''
 KEY_TX_ACTIVE=0
+LAST_ADDED=0
 TX_DIR=''
 TX_ACTIVE=0
 FW_ADDED=''
@@ -56,16 +57,23 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 require_root() { (( EUID == 0 )) || fail '此操作必须以 root 身份运行（sudo bash 脚本路径）。'; }
+sync_home_owner() {
+    if (( EUID == 0 )); then
+        chown --reference="$HOME" -- "$@" || return 1
+    fi
+}
 init_env() {
     [[ ! -L $HOME/.ssh && ! -L $AUTH_FILE ]] || { fail '拒绝操作符号链接形式的 SSH 目录或授权文件。'; return 1; }
     [[ ! -e $AUTH_FILE || -f $AUTH_FILE ]] || { fail '授权文件路径不是普通文件。'; return 1; }
     install -d -m 700 "$HOME/.ssh" || return 1
     [[ -e $AUTH_FILE ]] || ( umask 077; : > "$AUTH_FILE" ) || return 1
-    chmod 700 "$HOME/.ssh" && chmod 600 "$AUTH_FILE"
+    chmod 700 "$HOME/.ssh" && chmod 600 "$AUTH_FILE" || return 1
+    sync_home_owner "$HOME/.ssh" "$AUTH_FILE"
 }
 backup_auth() {
     local b="${AUTH_FILE}.bak.$(date +%Y%m%d%H%M%S).$$"
     cp -p -- "$AUTH_FILE" "$b" && chmod 600 "$b" || return 1
+    sync_home_owner "$b" || return 1
     say "授权文件备份：$b"
 }
 cleanup_key_temp() {
@@ -96,7 +104,7 @@ rollback_generated_key() {
 key_data() {
     local line=$1 type blob
     [[ $line != *$'\r'* && $line != *$'\n'* && ${#line} -le 16384 ]] || return 1
-    if [[ $line =~ (^|[[:space:]])(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))[[:space:]]+([A-Za-z0-9+/=]+)($|[[:space:]]) ]]; then
+    if [[ $line =~ (^|[[:space:]])(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+([A-Za-z0-9+/=]+)($|[[:space:]]) ]]; then
         type=${BASH_REMATCH[2]}; blob=${BASH_REMATCH[4]}
         printf '%s %s\n' "$type" "$blob"
     else
@@ -104,16 +112,12 @@ key_data() {
     fi
 }
 key_fingerprint() {
-    local line=$1 material output tmp
+    local line=$1 material output
     # read leaves the CR from CRLF authorized_keys lines in the value.
     line=${line%$'\r'}
     material=$(key_data "$line") || return 1
-    tmp=$(mktemp) || return 1
-    printf '%s\n' "$line" > "$tmp"
-    ssh-keygen -lf "$tmp" -E sha256 >/dev/null 2>&1 || { rm -f -- "$tmp"; return 1; }
-    printf '%s\n' "$material" > "$tmp"
-    output=$(ssh-keygen -lf "$tmp" -E sha256 2>/dev/null)
-    rm -f -- "$tmp"
+    printf '%s\n' "$line" | ssh-keygen -lf - -E sha256 >/dev/null 2>&1 || return 1
+    output=$(printf '%s\n' "$material" | ssh-keygen -lf - -E sha256 2>/dev/null) || return 1
     [[ $output == *SHA256:* ]] || return 1
     printf '%s\n' "$output" | awk '{print $2}'
 }
@@ -139,6 +143,7 @@ list_keys() {
 add_keys() {
     local source=$1 line fp old oldfp added=0 invalid=0 tmp trailing_newline
     local -A fingerprints=() records=()
+    LAST_ADDED=0
     init_env || return 1
     tmp=$(mktemp "${AUTH_FILE%/*}/.authorized_keys.XXXXXXXX") || return 1
     TMP_FILES+=("$tmp")
@@ -175,7 +180,8 @@ add_keys() {
     done 3< "$source"
     if (( added )); then
         backup_auth || return 1
-        chmod 600 "$tmp" && mv -f -- "$tmp" "$AUTH_FILE" || return 1
+        chmod 600 "$tmp" && sync_home_owner "$tmp" && mv -f -- "$tmp" "$AUTH_FILE" || return 1
+        LAST_ADDED=$added
         say "已添加 $added 条；当前有效公钥 $(key_count) 条。"
         log_event add_key success "count=$added"
     fi
@@ -208,7 +214,7 @@ delete_key() {
         confirm '当前为 SSH 会话；确认当前连接不依赖该公钥' || return 0
     fi
     backup_auth || return 1
-    chmod 600 "$tmp" && mv -f -- "$tmp" "$AUTH_FILE" || return 1
+    chmod 600 "$tmp" && sync_home_owner "$tmp" && mv -f -- "$tmp" "$AUTH_FILE" || return 1
     [[ $(stat -c %a "$AUTH_FILE") == 600 ]] || { fail '删除后权限验证失败。'; return 1; }
     say "已删除第 $answer 条，剩余 $(key_count) 条有效公钥。"
     log_event delete_key success "index=$answer"
@@ -242,7 +248,7 @@ generate_key() {
         unset pass; cleanup_key_temp; return 1
     fi
     unset pass
-    chmod 600 "$tmpdir/sshkey" && chmod 644 "$tmpdir/sshkey.pub" || { cleanup_key_temp; return 1; }
+    chmod 600 "$tmpdir/sshkey" && chmod 644 "$tmpdir/sshkey.pub" && sync_home_owner "$tmpdir/sshkey" "$tmpdir/sshkey.pub" || { cleanup_key_temp; return 1; }
     backup_dir=$(mktemp -d "$HOME/.ssh/.key-backup.XXXXXXXX") || { cleanup_key_temp; return 1; }
     KEY_BACKUP_DIR=$backup_dir
     KEY_DEST=$dest
@@ -255,6 +261,12 @@ generate_key() {
     mv -- "$tmpdir/sshkey" "$dest" || { rollback_generated_key; cleanup_key_temp; return 1; }
     mv -- "$tmpdir/sshkey.pub" "$dest.pub" || { rollback_generated_key; cleanup_key_temp; return 1; }
     add_keys "$dest.pub" || { rollback_generated_key; cleanup_key_temp; return 1; }
+    if (( LAST_ADDED == 0 )); then
+        say '[提示] 未确认授权新公钥，已回滚本次密钥生成。'
+        rollback_generated_key
+        cleanup_key_temp
+        return 1
+    fi
     KEY_TX_ACTIVE=0
     cleanup_key_temp
     if (( KEY_HAD_PRIV || KEY_HAD_PUB )); then say "旧密钥备份：$backup_dir"; else rmdir -- "$backup_dir" 2>/dev/null || :; fi
@@ -275,7 +287,7 @@ active_ports() {
 configured_ports() { effective | awk '$1=="port"{print $2}' | sort -un; }
 ssh_listening_ports() {
     local pid
-    pid=$(systemctl show --property=MainPID --value "$SERVICE") || return 1
+    pid=$(systemctl show --property=MainPID --value "${1:-$SERVICE}") || return 1
     [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
     ss -H -ltnp | awk -v pid="$pid" '
         index($0, "pid=" pid ",") {
@@ -331,10 +343,12 @@ tx_setup() {
     configured_ports > "$TX_DIR/ports" || return 1
     [[ -s $TX_DIR/ports ]] || { fail '无法记录原始 SSH 端口。'; return 1; }
     systemctl is-active "$SERVICE" > "$TX_DIR/service" || return 1
-    if command -v ufw >/dev/null; then ufw status numbered > "$TX_DIR/ufw.before" 2>&1 || return 1; fi
+    if command -v ufw >/dev/null; then
+        ufw status numbered > "$TX_DIR/ufw.before" 2>&1 || say '[警告] 无法读取 ufw 状态快照，已跳过。' >&2
+    fi
     if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
-        firewall-cmd --list-all > "$TX_DIR/firewalld.before" || return 1
-        firewall-cmd --permanent --list-all > "$TX_DIR/firewalld.permanent.before" || return 1
+        firewall-cmd --list-all > "$TX_DIR/firewalld.before" 2>&1 || say '[警告] 无法读取 firewalld 运行时快照，已跳过。' >&2
+        firewall-cmd --permanent --list-all > "$TX_DIR/firewalld.permanent.before" 2>&1 || say '[警告] 无法读取 firewalld 永久规则快照，已跳过。' >&2
     fi
     TX_ACTIVE=1
     say "事务备份：$TX_DIR"
@@ -414,8 +428,8 @@ write_config() {
             /^# END sshkey-manager managed settings$/ {managed=0; next}
             managed {next}
             { line=tolower($0) }
-            !matchblock && line ~ /^[[:space:]]*match[[:space:]]/ {matchblock=1}
-            !matchblock && ((kind=="port" && line ~ /^[[:space:]]*port[[:space:]]/) || (kind=="auth" && line ~ /^[[:space:]]*(passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication)[[:space:]]/)) {
+            !matchblock && line ~ /^[[:space:]]*match([[:space:]]|=)/ {matchblock=1}
+            !matchblock && ((kind=="port" && line ~ /^[[:space:]]*port([[:space:]]|=)/) || (kind=="auth" && line ~ /^[[:space:]]*(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|pubkeyauthentication)([[:space:]]|=)/)) {
                 print "# sshkey-manager previous: " $0; next
             }
             {print}
@@ -425,60 +439,64 @@ write_config() {
     chmod --reference="$SSH_CONFIG" "$tmp" && chown --reference="$SSH_CONFIG" "$tmp" && mv -f -- "$tmp" "$SSH_CONFIG"
 }
 config_conflicts() {
-    local directive=$1
-    if [[ -d /etc/ssh/sshd_config.d ]] && grep -Ein "^[[:space:]]*(${directive})[[:space:]]" /etc/ssh/sshd_config.d/*.conf 2>/dev/null; then
+    local directive=$1 warn_only=${2:-0}
+    if [[ -d /etc/ssh/sshd_config.d ]] && grep -Ein "^[[:space:]]*(${directive})([[:space:]]|=)" /etc/ssh/sshd_config.d/*.conf 2>/dev/null; then
+        if (( warn_only )); then
+            say '[提示] 配置片段中存在相关指令；将由 sshd_config 顶部托管块覆盖，并以 sshd -T 生效结果为准。'
+            return 0
+        fi
         fail '配置片段中存在相关指令；请手工检查后再操作。'
         return 1
     fi
 }
-check_key_login() {
-    local user=$1 data ak path count
-    id "$user" >/dev/null 2>&1 || { fail '用户不存在。'; return 1; }
-    data=$(effective "$user") || { fail '无法取得该用户的有效 SSH 配置。'; return 1; }
-    [[ $(awk '$1=="pubkeyauthentication"{print $2}' <<< "$data") == yes ]] || { fail 'PubkeyAuthentication 未启用。'; return 1; }
-    [[ $(awk '$1=="authenticationmethods"{print $2}' <<< "$data") == any ]] || { fail 'AuthenticationMethods 存在额外限制；请手工验证。'; return 1; }
-    if [[ $user == root ]]; then
-        [[ $(awk '$1=="permitrootlogin"{print $2}' <<< "$data") == yes || $(awk '$1=="permitrootlogin"{print $2}' <<< "$data") == prohibit-password ]] || { fail 'PermitRootLogin 不允许 root 密钥登录。'; return 1; }
+kbd_auth_directive() {
+    local bin data
+    bin=$(sshd_bin) || return 1
+    data=$("$bin" -T 2>/dev/null) || return 1
+    if awk '$1=="kbdinteractiveauthentication"{found=1} END{exit !found}' <<< "$data"; then
+        say KbdInteractiveAuthentication
+    elif awk '$1=="challengeresponseauthentication"{found=1} END{exit !found}' <<< "$data"; then
+        say ChallengeResponseAuthentication
+    else
+        say KbdInteractiveAuthentication
     fi
-    ak=$(awk '$1=="authorizedkeysfile"{print $2}' <<< "$data")
-    [[ $ak == .ssh/authorized_keys ]] || { fail "AuthorizedKeysFile=$ak；当前版本只自动验证默认路径。"; return 1; }
-    path=$(getent passwd "$user" | cut -d: -f6)/.ssh/authorized_keys
-    [[ -f $path && ! -L $path ]] || { fail '目标用户授权文件不存在。'; return 1; }
-    [[ $(stat -c %a "$path") == 600 && $(stat -c %a "${path%/*}") == 700 ]] || { fail '目标用户 SSH 文件权限异常。'; return 1; }
-    [[ ! $(stat -c %a "${path%/.ssh/authorized_keys}") =~ [2367][0-7]$ ]] || { fail '用户主目录可能允许其他用户写入。'; return 1; }
-    count=$(key_count "$path")
-    (( count > 0 )) || fail '没有格式有效的授权公钥。'
 }
 set_password() {
-    local mode=$1 user data
+    local mode=$1 bin data kbd_dir kbd_key auth_count
     require_root || return 1
-    read -r -p '目标 SSH 用户：' user || return 1
     if [[ $mode == no ]]; then
-        check_key_login "$user" || return 1
-        say "在另一终端使用 ssh -o PreferredAuthentications=publickey -o PasswordAuthentication=no $user@服务器地址 登录并执行命令。"
-        confirm '已通过独立连接成功使用密钥登录' || return 0
+        say '此操作将关闭所有 SSH 用户的密码认证和键盘交互认证。'
+        auth_count=$(key_count)
+        say "当前授权文件（$AUTH_FILE）有效公钥：$auth_count 条。"
+        confirm '确认关闭所有 SSH 用户的密码登录（请先确保公钥登录可用）' || return 0
+        if (( auth_count == 0 )); then
+            say '[危险] 当前授权文件中没有有效公钥，关闭密码登录可能导致无法通过 SSH 登录！'
+            confirm '仍要强制关闭密码登录' || return 0
+        fi
     fi
-    config_conflicts 'PasswordAuthentication|KbdInteractiveAuthentication|PubkeyAuthentication' || return 1
-    if grep -Eiq '^[[:space:]]*Match[[:space:]]' "$SSH_CONFIG" /etc/ssh/sshd_config.d/*.conf 2>/dev/null; then
+    config_conflicts 'PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication|PubkeyAuthentication' 1 || return 1
+    if grep -Eiq '^[[:space:]]*Match([[:space:]]|=)' "$SSH_CONFIG" /etc/ssh/sshd_config.d/*.conf 2>/dev/null; then
         fail '存在 Match 配置，无法确认所有连接的认证结果；请手工修改。'
         return 1
     fi
+    kbd_dir=$(kbd_auth_directive) || { fail '无法读取当前 sshd 全局配置以确定键盘交互认证指令。'; return 1; }
+    kbd_key=${kbd_dir,,}
     begin_tx || return 1
     if [[ $mode == no ]]; then
-        write_config $'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes' auth || { rollback; return 1; }
+        write_config "$(printf 'PasswordAuthentication no\n%s no\nPubkeyAuthentication yes' "$kbd_dir")" auth || { rollback; return 1; }
     else
-        write_config $'PasswordAuthentication yes\nKbdInteractiveAuthentication yes\nPubkeyAuthentication yes' auth || { rollback; return 1; }
+        write_config "$(printf 'PasswordAuthentication yes\n%s yes\nPubkeyAuthentication yes' "$kbd_dir")" auth || { rollback; return 1; }
     fi
-    data=$(effective "$user") || { rollback; return 1; }
-    [[ $(awk '$1=="passwordauthentication"{print $2}' <<< "$data") == "$mode" ]] || { rollback; return 1; }
-    [[ $(awk '$1=="kbdinteractiveauthentication"{print $2}' <<< "$data") == "$mode" ]] || { rollback; return 1; }
-    [[ $(awk '$1=="pubkeyauthentication"{print $2}' <<< "$data") == yes ]] || { rollback; return 1; }
+    bin=$(sshd_bin) && data=$("$bin" -T) || { abort_tx '无法读取修改后的 SSH 全局配置。'; return 1; }
+    [[ $(awk '$1=="passwordauthentication"{print $2}' <<< "$data") == "$mode" ]] || { abort_tx 'PasswordAuthentication 生效值与预期不符（可能被其他配置片段优先覆盖）。'; return 1; }
+    [[ $(awk -v k="$kbd_key" '$1==k{print $2}' <<< "$data") == "$mode" ]] || { abort_tx "$kbd_dir 生效值与预期不符（可能被其他配置片段优先覆盖）。"; return 1; }
+    [[ $(awk '$1=="pubkeyauthentication"{print $2}' <<< "$data") == yes ]] || { abort_tx 'PubkeyAuthentication 生效值与预期不符。'; return 1; }
     reload_service || { rollback; return 1; }
     if [[ $mode == no ]]; then
-        say '请再次从独立终端验证密钥登录仍然可用。'
-        confirm '修改后已成功用密钥建立新连接' || { rollback; return 1; }
+        say '已关闭所有 SSH 用户的密码认证和键盘交互认证。'
+    else
+        say '已开启 SSH 密码认证和键盘交互认证。'
     fi
-    say '配置已加载；密码认证状态还需在客户端验证。'
     commit_tx "password_$mode"
 }
 open_port() {
@@ -537,19 +555,15 @@ change_port() {
         open_port "$new" || { abort_tx "无法放行端口 $new。"; return 1; }
         apply_ports "$directives" "$expected" || { rollback; return 1; }
     fi
-    say "当前新旧端口均在监听。请在另一终端用 ssh -o ControlPath=none -p $new 用户@服务器地址 完成密钥登录并执行命令。"
-    if ! confirm '已从外部成功使用新端口登录'; then
-        say '未确认新连接，保留新旧双端口配置。'
-        commit_tx port_transition
-        return 0
-    fi
+    say "新端口 $new 和旧端口均在监听。"
     if confirm '确认关闭旧 SSH 端口监听'; then
         apply_ports "Port $new" "$new" || { rollback; return 1; }
         say '旧防火墙规则未自动删除；请确认其他服务用途后手工清理。'
+        commit_tx port_change
     else
-        say '保留双端口监听。'
+        say '保留新旧端口监听。'
+        commit_tx port_transition
     fi
-    commit_tx port_change
 }
 apply_ports() {
     local directives=$1 expected=$2 actual
@@ -561,11 +575,11 @@ apply_ports() {
     reload_service || { fail '重新加载 SSH 服务失败。'; return 1; }
     wait_for_ssh_ports "$expected"
 }
-environment() {
-    local unit service_id ports data password pubkey
+show_ssh_status() {
+    local unit service_id listening bin data ports password pubkey
     local -A shown_services=()
-    [[ -r /etc/os-release ]] && . /etc/os-release && say "系统：${PRETTY_NAME:-未知}"
-    say "用户：$(id -un)"
+    [[ -r /etc/os-release ]] && ( . /etc/os-release; say "系统：${PRETTY_NAME:-未知}" )
+    say "用户：$(id -un)（授权文件：$AUTH_FILE）"
     if command -v systemctl >/dev/null; then
         for unit in ssh.service sshd.service ssh.socket sshd.socket; do
             systemctl is-active --quiet "$unit" || continue
@@ -573,37 +587,56 @@ environment() {
             service_id=${service_id:-$unit}
             [[ ${shown_services[$service_id]+yes} ]] && continue
             shown_services[$service_id]=1
-            say "SSH 管理：$service_id (active)"
+            say "运行中的 SSH 单元：$service_id"
+            if [[ $unit == *.service ]] && listening=$(ssh_listening_ports "$service_id" 2>/dev/null) && [[ -n $listening ]]; then
+                say "实际监听端口：${listening//$'\n'/, }"
+            fi
         done
     fi
-    data=$(effective) || data=''
-    ports=$(awk '$1=="port"{print $2}' <<< "$data" | paste -sd, -)
-    password=$(awk '$1=="passwordauthentication"{print $2; exit}' <<< "$data")
-    pubkey=$(awk '$1=="pubkeyauthentication"{print $2; exit}' <<< "$data")
-    say "配置端口：${ports:-未知}"
-    say "密码认证：${password:-未知}"
-    say "公钥认证：${pubkey:-未知}"
+    if ! bin=$(sshd_bin); then
+        say '[提示] 找不到 sshd，无法读取全局配置。'
+    elif data=$("$bin" -T 2>&1); then
+        ports=$(awk '$1=="port"{print $2}' <<< "$data" | paste -sd, -)
+        password=$(awk '$1=="passwordauthentication"{print $2; exit}' <<< "$data")
+        pubkey=$(awk '$1=="pubkeyauthentication"{print $2; exit}' <<< "$data")
+        say "全局配置：端口 ${ports:-未返回}，密码认证 ${password:-未返回}，公钥认证 ${pubkey:-未返回}"
+    else
+        say '[提示] sshd 无法读取全局配置：'
+        say "${data:-sshd -T 未返回错误详情。}"
+    fi
     say "当前授权公钥：$(key_count)"
     if command -v ufw >/dev/null; then ufw status | head -1; fi
     if command -v firewall-cmd >/dev/null; then firewall-cmd --state 2>/dev/null || :; fi
     if command -v getenforce >/dev/null; then say "SELinux：$(getenforce)"; fi
+}
+edit_auth() {
+    local -a editor_cmd=()
+    local rc
+    init_env && backup_auth || return 1
+    read -r -a editor_cmd <<< "${EDITOR:-vi}"
+    (( ${#editor_cmd[@]} )) || editor_cmd=(vi)
+    "${editor_cmd[@]}" "$AUTH_FILE"
+    rc=$?
+    chmod 600 "$AUTH_FILE" || return 1
+    sync_home_owner "$AUTH_FILE" || return 1
+    return "$rc"
 }
 main() {
     local choice tmp user url
     command -v ssh-keygen >/dev/null || { fail '需要 ssh-keygen。'; exit 1; }
     while :; do
         say '=== SSH Key 密钥管理 ==='
-        environment
+        show_ssh_status
         say '1 生成密钥  2 手动添加公钥  3 GitHub 导入  4 URL 导入'
         say '5 编辑授权文件  6 查看公钥  d 删除公钥'
-        say '7 关闭密码登录  8 开启密码登录  9 修改端口  0 退出'
+        say '7 关闭所有 SSH 用户的密码登录  8 开启密码登录  9 修改端口  0 退出'
         read -r -p '选择：' choice || break
         case $choice in
             1) generate_key ;;
-            2) tmp=$(mktemp) || continue; TMP_FILES+=("$tmp"); read -r -p '粘贴公钥：' user; printf '%s\n' "$user" > "$tmp"; add_keys "$tmp" ;;
-            3) read -r -p 'GitHub 用户名：' user; if [[ $user =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ && $user != *--* ]]; then fetch_keys "https://github.com/$user.keys"; else fail '用户名格式无效。'; fi ;;
-            4) read -r -p 'HTTPS 公钥 URL：' url; fetch_keys "$url" ;;
-            5) init_env && backup_auth && "${EDITOR:-vi}" "$AUTH_FILE" && chmod 600 "$AUTH_FILE" ;;
+            2) user=''; read -r -p '粘贴公钥：' user || continue; tmp=$(mktemp) || continue; TMP_FILES+=("$tmp"); printf '%s\n' "$user" > "$tmp"; add_keys "$tmp" ;;
+            3) user=''; read -r -p 'GitHub 用户名：' user || continue; if [[ $user =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ && $user != *--* ]]; then fetch_keys "https://github.com/$user.keys"; else fail '用户名格式无效。'; fi ;;
+            4) url=''; read -r -p 'HTTPS 公钥 URL：' url || continue; fetch_keys "$url" ;;
+            5) edit_auth ;;
             6) list_keys ;;
             d|D) delete_key ;;
             7) set_password no ;;
