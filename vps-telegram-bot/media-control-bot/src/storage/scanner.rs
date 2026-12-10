@@ -65,7 +65,9 @@ pub fn scan_directory_within(dir: &Path, base_dir: &Path) -> Result<DirListing> 
         return Err(AppError::directory_not_found(dir).into());
     }
 
-    let canonical_base = base_dir.canonicalize().ok();
+    let canonical_base = base_dir
+        .canonicalize()
+        .map_err(|_| AppError::path_traversal(base_dir))?;
     let mut dirs: Vec<DirItem> = Vec::new();
     let mut files: Vec<DirItem> = Vec::new();
 
@@ -100,20 +102,18 @@ pub fn scan_directory_within(dir: &Path, base_dir: &Path) -> Result<DirListing> 
 
         let (is_dir, is_file, size) = if file_type.is_symlink() {
             let entry_path = entry.path();
-            if let Some(ref base) = canonical_base {
-                match entry_path.canonicalize() {
-                    Ok(target_canon) if target_canon.starts_with(base) => {}
-                    Ok(_) => {
-                        warn!(name = %name, "Skipping symlink pointing outside BASE_DIR");
-                        continue;
-                    }
-                    Err(e) => {
-                        warn!(name = %name, error = %e, "Failed to resolve symlink");
-                        continue;
-                    }
+            let target_canon = match entry_path.canonicalize() {
+                Ok(target_canon) if target_canon.starts_with(&canonical_base) => target_canon,
+                Ok(_) => {
+                    warn!(name = %name, "Skipping symlink pointing outside BASE_DIR");
+                    continue;
                 }
-            }
-            match std::fs::metadata(&entry_path) {
+                Err(e) => {
+                    warn!(name = %name, error = %e, "Failed to resolve symlink");
+                    continue;
+                }
+            };
+            match std::fs::metadata(&target_canon) {
                 Ok(meta) => (meta.is_dir(), meta.is_file(), meta.len()),
                 Err(e) => {
                     warn!(name = %name, error = %e, "Failed to follow symlink");

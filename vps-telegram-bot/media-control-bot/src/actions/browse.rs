@@ -106,11 +106,23 @@ pub async fn action_browse(
         escape_html(&mtime_str)
     );
 
-    bot.answer_callback_query(&q.id).await?;
-    bot.edit_message_text(msg.chat.id, msg.id, html_text)
+    let _ = bot.answer_callback_query(&q.id).await;
+    if let Err(edit_err) = bot
+        .edit_message_text(msg.chat.id, msg.id, &html_text)
         .parse_mode(ParseMode::Html)
         .reply_markup(back_to_main_keyboard())
-        .await?;
+        .await
+    {
+        if !matches!(
+            edit_err,
+            teloxide::RequestError::Api(teloxide::ApiError::MessageNotModified)
+        ) {
+            bot.send_message(msg.chat.id, html_text)
+                .parse_mode(ParseMode::Html)
+                .reply_markup(back_to_main_keyboard())
+                .await?;
+        }
+    }
 
     Ok(())
 }

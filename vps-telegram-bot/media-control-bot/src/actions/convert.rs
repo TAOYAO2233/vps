@@ -49,7 +49,7 @@ pub async fn start_convert(
     let state_for_clear = Arc::clone(&state);
 
     task_manager
-        .start_exclusive("批量无损转封装 MP4", move |task_id, cancel_rx| {
+        .start_exclusive_in_chat(Some(msg.chat.id.0), "批量无损转封装 MP4", move |task_id, cancel_rx| {
             let bot = bot_clone.clone();
             let msg = msg_clone.clone();
             let state_inner = Arc::clone(&state);
@@ -66,7 +66,7 @@ pub async fn start_convert(
     Ok(())
 }
 
-/// 在独占任务内执行批量无损转封装。
+/// 在独占任务内执行批量无损转封装（带顶层异常兜底，防止 `?` 早退导致进度卡片永久卡死）。
 async fn do_convert(
     bot: Bot,
     msg: Message,
@@ -75,6 +75,48 @@ async fn do_convert(
     raw_files: Vec<PathBuf>,
     task_id: u64,
     cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut progress_msg_id = None;
+    let mut terminal_reported = false;
+    let res = do_convert_inner(
+        bot.clone(),
+        msg.clone(),
+        state,
+        config,
+        raw_files,
+        task_id,
+        cancel_rx,
+        &mut progress_msg_id,
+        &mut terminal_reported,
+    )
+    .await;
+    if let Err(ref e) = res {
+        if !is_cancelled_err(e) && !terminal_reported {
+            let err_html = format!(
+                "❌ <b>批量无损转封装异常中断</b>\n{}",
+                escape_html(&sanitize_user_error(e))
+            );
+            if let Some(pid) = progress_msg_id {
+                edit_html_bounded(&bot, msg.chat.id, pid, err_html).await;
+            } else {
+                send_html_bounded(&bot, msg.chat.id, err_html).await;
+            }
+        }
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn do_convert_inner(
+    bot: Bot,
+    msg: Message,
+    state: SharedState,
+    config: Arc<Config>,
+    raw_files: Vec<PathBuf>,
+    task_id: u64,
+    cancel_rx: watch::Receiver<bool>,
+    progress_msg_id: &mut Option<teloxide::types::MessageId>,
+    terminal_reported: &mut bool,
 ) -> Result<()> {
     if *cancel_rx.borrow() {
         return Err(AppError::Cancelled.into());
@@ -94,6 +136,7 @@ async fn do_convert(
                     format!("❌ <b>转封装预检失败</b>:\n{}", escape_html(&sanitize_user_error(&e))),
                 )
                 .await;
+                *terminal_reported = true;
                 return Err(e);
             }
         };
@@ -109,6 +152,7 @@ async fn do_convert(
             format!("❌ <b>转封装预检未通过</b>:\n{}", escape_html(&sanitize_user_error(&e))),
         )
         .await;
+        *terminal_reported = true;
         return Err(e);
     }
     let total = verified_files.len();
@@ -124,6 +168,7 @@ async fn do_convert(
         &cancel_rx,
     )
     .await?;
+    *progress_msg_id = Some(progress_msg.id);
 
     let disk_monitor = {
         let s = state.read().await;
@@ -155,6 +200,7 @@ async fn do_convert(
                 ),
             )
             .await;
+            *terminal_reported = true;
             return Err(e);
         }
     }
@@ -429,6 +475,7 @@ async fn do_convert(
     }
 
     edit_html_bounded(&bot, msg.chat.id, progress_msg.id, summary).await;
+    *terminal_reported = true;
 
     if success_count == 0 && total > 0 {
         return Err(AppError::Io("批量无损转封装全部失败".to_string()).into());

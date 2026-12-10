@@ -110,29 +110,56 @@ pub fn smart_rename(first_file: &Path) -> String {
     output_name.replace("__", "_")
 }
 
-/// 格式化 YouTube 上传任务列表为 Telegram 消息文本。
+/// 格式化 YouTube 上传任务列表为 Telegram HTML 消息文本。
 ///
-/// 明确区分“本地读取/发送进度”与“服务端已确认接收（`308 Range`）进度”。
+/// 明确区分“本地读取/发送进度”与“服务端已确认接收（`308 Range`）进度”，
+/// 并按完整条目边界控制总长度，避免截断破坏 HTML 标签或转义实体。
 #[must_use]
 pub fn format_upload_list(uploads: &HashMap<String, UploadTask>) -> String {
+    const MAX_UPLOAD_LIST_CHARS: usize = 3800;
+    const FOOTER: &str = "\n发送 /stop 可立即停止所有运行中及排队中的上传任务。";
+    const OMITTED_RESERVE_CHARS: usize = 80;
+
     let mut tasks: Vec<&UploadTask> = uploads.values().collect();
     tasks.sort_by_key(|t| t.created_at);
 
-    let mut lines = vec![format!("📤 <b>YouTube 上传任务</b> ({} 个)\n", tasks.len())];
+    let header = format!("📤 <b>YouTube 上传任务</b> ({} 个)\n", tasks.len());
+    let mut lines = vec![header.clone()];
+    let mut used_chars = header.chars().count();
+    let max_body_chars = MAX_UPLOAD_LIST_CHARS
+        .saturating_sub(FOOTER.chars().count())
+        .saturating_sub(OMITTED_RESERVE_CHARS);
+    let mut shown = 0usize;
 
     for (idx, task) in tasks.iter().enumerate() {
-        lines.push(format!(
+        let short_name: String = task.filename.chars().take(120).collect();
+        let short_status: String = task.status.chars().take(80).collect();
+        let entry = format!(
             "{}. <code>{}</code>\n   状态: {}\n   进度: 本地发送 <code>{:.1}%</code> | 服务端确认 <code>{:.1}%</code>\n   已运行: <code>{}</code>",
             idx + 1,
-            escape_html(&task.filename),
-            escape_html(&task.status),
+            escape_html(&short_name),
+            escape_html(&short_status),
             task.local_sent_percent,
             task.server_confirmed_percent,
             format_elapsed(task.elapsed_secs()),
+        );
+        let entry_chars = entry.chars().count() + 1;
+        if shown > 0 && used_chars + entry_chars > max_body_chars {
+            break;
+        }
+        used_chars += entry_chars;
+        lines.push(entry);
+        shown += 1;
+    }
+
+    let omitted = tasks.len().saturating_sub(shown);
+    if omitted > 0 {
+        lines.push(format!(
+            "\n…另有 {omitted} 个上传任务未展开，请使用 /tasks 分页查看或单独停止。"
         ));
     }
 
-    lines.push("\n发送 /stop 可立即停止所有运行中及排队中的上传任务。".to_string());
+    lines.push(FOOTER.to_string());
     lines.join("\n")
 }
 

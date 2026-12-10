@@ -637,7 +637,7 @@ pub fn format_capacity_alert_message(
          📦 已用 / 总量: <code>{used_h}</code> / <code>{total_h}</code>\n\
          🟢 剩余可用: <code>{avail_h}</code>{jump_note}\n\n\
          请及时清理历史录播文件，避免录制或合并因磁盘写满中断。",
-        level.label(),
+        escape_html(level.label()),
         stats.display_use_percent,
         stats.raw_use_percent
     )

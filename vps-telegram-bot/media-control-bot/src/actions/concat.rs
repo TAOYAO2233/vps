@@ -37,7 +37,7 @@ use crate::media::merge::{
 use crate::storage::disk::estimate_merge_required_bytes;
 use crate::storage::filesystem::{ensure_stable_files, remove_if_exists, write_concat_list, TempWorkDir};
 use crate::storage::path::{publish_temp_file_no_overwrite, unique_path, PathGuard};
-use crate::utils::format::{escape_html, smart_rename};
+use crate::utils::format::{escape_html, format_duration, smart_rename};
 use crate::utils::redact::sanitize_user_error;
 
 /// 启动无损视频合并独占任务。
@@ -59,7 +59,7 @@ pub async fn start_concat(
     let state_for_clear = Arc::clone(&state);
 
     task_manager
-        .start_exclusive("视频无损合并", move |task_id, cancel_rx| {
+        .start_exclusive_in_chat(Some(msg.chat.id.0), "视频无损合并", move |task_id, cancel_rx| {
             let bot = bot_clone.clone();
             let msg = msg_clone.clone();
             let state_inner = Arc::clone(&state);
@@ -81,10 +81,11 @@ struct SegmentFailureDiag {
     segment_index: usize,
     filename: String,
     last_progress_secs: Option<f64>,
+    verify_reason: String,
     stderr_summary: String,
 }
 
-/// 在独占任务内执行完整的无损合并与容错状态机。
+/// 在独占任务内执行完整的无损合并与容错状态机（带顶层异常兜底，防止 `?` 早退导致进度卡片永久卡死）。
 async fn do_concat(
     bot: Bot,
     msg: Message,
@@ -93,6 +94,48 @@ async fn do_concat(
     raw_files: Vec<PathBuf>,
     task_id: u64,
     cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut progress_msg_id = None;
+    let mut terminal_reported = false;
+    let res = do_concat_inner(
+        bot.clone(),
+        msg.clone(),
+        state,
+        config,
+        raw_files,
+        task_id,
+        cancel_rx,
+        &mut progress_msg_id,
+        &mut terminal_reported,
+    )
+    .await;
+    if let Err(ref e) = res {
+        if !is_cancelled_err(e) && !terminal_reported {
+            let err_html = format!(
+                "❌ <b>无损合并异常中断（已清理临时文件）</b>\n{}",
+                escape_html(&sanitize_user_error(e))
+            );
+            if let Some(pid) = progress_msg_id {
+                edit_html_bounded(&bot, msg.chat.id, pid, err_html).await;
+            } else {
+                send_html_bounded(&bot, msg.chat.id, err_html).await;
+            }
+        }
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn do_concat_inner(
+    bot: Bot,
+    msg: Message,
+    state: SharedState,
+    config: Arc<Config>,
+    raw_files: Vec<PathBuf>,
+    task_id: u64,
+    cancel_rx: watch::Receiver<bool>,
+    progress_msg_id: &mut Option<teloxide::types::MessageId>,
+    terminal_reported: &mut bool,
 ) -> Result<()> {
     let started_at = Instant::now();
     let guard = PathGuard::new(config.base_dir.clone());
@@ -113,6 +156,7 @@ async fn do_concat(
                     format!("❌ <b>无损合并预检失败</b>:\n{}", escape_html(&sanitize_user_error(&e))),
                 )
                 .await;
+                *terminal_reported = true;
                 return Err(e);
             }
         };
@@ -132,6 +176,7 @@ async fn do_concat(
             format!("❌ <b>无损合并预检失败</b>:\n{}", escape_html(&sanitize_user_error(&err))),
         )
         .await;
+        *terminal_reported = true;
         return Err(err);
     }
 
@@ -142,6 +187,7 @@ async fn do_concat(
             format!("❌ <b>无损合并预检未通过</b>:\n{}", escape_html(&sanitize_user_error(&e))),
         )
         .await;
+        *terminal_reported = true;
         return Err(e);
     }
 
@@ -174,6 +220,7 @@ async fn do_concat(
         &cancel_rx,
     )
     .await?;
+    *progress_msg_id = Some(progress_msg.id);
 
     // 2. 逐分段执行带超时与取消监听的 FFprobe 元数据与编码兼容性预检
     let mut probed_segments: Vec<(PathBuf, MediaProbeInfo)> =
@@ -214,6 +261,7 @@ async fn do_concat(
                     &sanitize_user_error(&e),
                 );
                 edit_html_bounded(&bot, msg.chat.id, progress_msg.id, report).await;
+                *terminal_reported = true;
                 return Err(e);
             }
         }
@@ -228,6 +276,7 @@ async fn do_concat(
             "",
         );
         edit_html_bounded(&bot, msg.chat.id, progress_msg.id, report).await;
+        *terminal_reported = true;
         return Err(compat_err.into());
     }
 
@@ -251,6 +300,7 @@ async fn do_concat(
             "",
         );
         edit_html_bounded(&bot, msg.chat.id, progress_msg.id, report).await;
+        *terminal_reported = true;
         return Err(space_err);
     }
 
@@ -298,6 +348,7 @@ async fn do_concat(
         all_durations_known,
         total_input_size,
         input_has_audio,
+        Some(&probed_segments[0].1),
         0,
         config.merge_max_loss_seconds,
         config.merge_min_duration_ratio,
@@ -333,6 +384,14 @@ async fn do_concat(
     }
 
     // ── 阶段 2A：逐分段标准无损重封装为 MPEG-TS 后拼接 ────────────────────────────
+    let mut stage_notes: Vec<String> = vec![format!(
+        "阶段 1 直接拼接：{}",
+        stage1_check
+            .failure_reason
+            .as_deref()
+            .unwrap_or("未通过完整性校验")
+    )];
+
     edit_html_cancellable(
         &bot,
         msg.chat.id,
@@ -395,7 +454,7 @@ async fn do_concat(
             return Err(AppError::Cancelled.into());
         }
 
-        let ts_ok = match verify_ts_segment(
+        let ts_verify_err = match verify_ts_segment(
             &ts_paths[idx],
             &step,
             seg_probe.duration_secs,
@@ -414,12 +473,18 @@ async fn do_concat(
             Err(e) => return Err(e),
         };
 
-        if !ts_ok {
+        if let Some(verify_reason) = ts_verify_err {
             failed_seg_indices.push(idx);
+            stage_notes.push(format!(
+                "阶段 2A 分段 #{} 重封装：{}",
+                idx + 1,
+                verify_reason
+            ));
             last_failure_diag = Some(SegmentFailureDiag {
                 segment_index: idx + 1,
                 filename: seg_name,
                 last_progress_secs: step.last_progress_secs,
+                verify_reason,
                 stderr_summary: step.stderr_summary,
             });
         }
@@ -448,6 +513,7 @@ async fn do_concat(
             all_durations_known,
             total_input_size,
             input_has_audio,
+            Some(&probed_segments[0].1),
             0,
             config.merge_max_loss_seconds,
             config.merge_min_duration_ratio,
@@ -481,6 +547,13 @@ async fn do_concat(
             )
             .await;
         }
+        stage_notes.push(format!(
+            "阶段 2A TS 拼接：{}",
+            check_2a
+                .failure_reason
+                .as_deref()
+                .unwrap_or("未通过完整性校验")
+        ));
     }
 
     // ── 阶段 2B：启用 -fflags +discardcorrupt+genpts 容错无损重封装 ───────────────
@@ -492,6 +565,7 @@ async fn do_concat(
     };
 
     failed_seg_indices.clear();
+    last_failure_diag = None;
 
     for idx in indices_for_2b {
         if *cancel_rx.borrow() {
@@ -536,7 +610,7 @@ async fn do_concat(
             return Err(AppError::Cancelled.into());
         }
 
-        let ts_ok = match verify_ts_segment(
+        let ts_verify_err = match verify_ts_segment(
             &ts_paths[idx],
             &step,
             seg_probe.duration_secs,
@@ -555,12 +629,18 @@ async fn do_concat(
             Err(e) => return Err(e),
         };
 
-        if !ts_ok {
+        if let Some(verify_reason) = ts_verify_err {
             failed_seg_indices.push(idx);
+            stage_notes.push(format!(
+                "阶段 2B 分段 #{} 容错重封装：{}",
+                idx + 1,
+                verify_reason
+            ));
             last_failure_diag = Some(SegmentFailureDiag {
                 segment_index: idx + 1,
                 filename: seg_name,
                 last_progress_secs: step.last_progress_secs,
+                verify_reason,
                 stderr_summary: step.stderr_summary,
             });
         }
@@ -591,6 +671,7 @@ async fn do_concat(
             all_durations_known,
             total_input_size,
             input_has_audio,
+            Some(&probed_segments[0].1),
             0,
             config.merge_max_loss_seconds,
             config.merge_min_duration_ratio,
@@ -626,6 +707,13 @@ async fn do_concat(
         }
 
         let interrupted = !concat_2b.is_success();
+        stage_notes.push(format!(
+            "阶段 2B 容错 TS 拼接：{}",
+            check_2b
+                .failure_reason
+                .as_deref()
+                .unwrap_or("未通过完整性校验")
+        ));
         last_concat_stderr = concat_2b.stderr_summary;
         last_concat_time = concat_2b.last_progress_secs;
         // A successfully exited FFmpeg with an invalid duration provides no evidence of an interrupted segment.
@@ -652,6 +740,7 @@ async fn do_concat(
             let (seg_path, seg_probe) = &probed_segments[idx];
             let seg_name = display_name(seg_path);
             let seg_dur = seg_probe.duration_secs;
+            let mut last_2c_reason: Option<String> = None;
             if seg_dur > 2.0 {
                 for trim_s in 1..=config.merge_max_loss_seconds {
                     if *cancel_rx.borrow() {
@@ -681,7 +770,7 @@ async fn do_concat(
                         notify_cancelled(&bot, &msg, &progress_msg).await;
                         return Err(AppError::Cancelled.into());
                     }
-                    let ts_ok = match verify_ts_segment(
+                    let ts_verify_err = match verify_ts_segment(
                         &ts_paths[idx],
                         &step,
                         keep_dur,
@@ -699,7 +788,11 @@ async fn do_concat(
                         }
                         Err(e) => return Err(e),
                     };
-                    if !ts_ok {
+                    if let Some(verify_reason) = ts_verify_err {
+                        last_2c_reason = Some(verify_reason);
+                        if !step.stderr_summary.is_empty() {
+                            last_concat_stderr = step.stderr_summary;
+                        }
                         continue;
                     }
 
@@ -721,6 +814,7 @@ async fn do_concat(
                         all_durations_known,
                         total_input_size,
                         input_has_audio,
+                        Some(&probed_segments[0].1),
                         trim_s,
                         config.merge_max_loss_seconds,
                         config.merge_min_duration_ratio,
@@ -751,7 +845,21 @@ async fn do_concat(
                         ));
                         break;
                     }
+                    last_2c_reason = check_2c.failure_reason.clone();
+                    last_concat_check = Some(check_2c);
+                    last_concat_time = concat_2c.last_progress_secs;
+                    if !concat_2c.stderr_summary.is_empty() {
+                        last_concat_stderr = concat_2c.stderr_summary;
+                    }
                 }
+            }
+            if verified_2c.is_none() {
+                stage_notes.push(format!(
+                    "阶段 2C 分段 #{} 片尾截除 (≤{}s)：{}",
+                    idx + 1,
+                    config.merge_max_loss_seconds,
+                    last_2c_reason.as_deref().unwrap_or("未通过完整性校验")
+                ));
             }
         } else {
             let mut trims_applied: Vec<SegmentTrimRecord> = Vec::new();
@@ -768,10 +876,17 @@ async fn do_concat(
 
                 if remaining_budget == 0 || seg_dur <= 2.0 {
                     all_repaired = false;
+                    stage_notes.push(format!(
+                        "阶段 2C 分段 #{} 跳过片尾截除（剩余额度 {}s，分段时长 {:.1}s）",
+                        idx + 1,
+                        remaining_budget,
+                        seg_dur
+                    ));
                     break;
                 }
 
                 let mut repaired_this_seg = false;
+                let mut last_trim_diag: Option<SegmentFailureDiag> = None;
                 for trim_s in 1..=remaining_budget {
                     if *cancel_rx.borrow() {
                         drop(temp_dir);
@@ -804,7 +919,7 @@ async fn do_concat(
                         return Err(AppError::Cancelled.into());
                     }
 
-                    let ts_ok = match verify_ts_segment(
+                    let ts_verify_err = match verify_ts_segment(
                         &ts_paths[idx],
                         &step,
                         keep_dur,
@@ -823,7 +938,15 @@ async fn do_concat(
                         Err(e) => return Err(e),
                     };
 
-                    if ts_ok {
+                    if let Some(verify_reason) = ts_verify_err {
+                        last_trim_diag = Some(SegmentFailureDiag {
+                            segment_index: idx + 1,
+                            filename: seg_name.clone(),
+                            last_progress_secs: step.last_progress_secs,
+                            verify_reason,
+                            stderr_summary: step.stderr_summary,
+                        });
+                    } else {
                         total_trimmed_secs += trim_s;
                         trims_applied.push(SegmentTrimRecord {
                             segment_index: idx + 1,
@@ -838,6 +961,20 @@ async fn do_concat(
 
                 if !repaired_this_seg {
                     all_repaired = false;
+                    if let Some(mut diag) = last_trim_diag {
+                        stage_notes.push(format!(
+                            "阶段 2C 分段 #{} 片尾截除 (≤{}s)：{}",
+                            idx + 1,
+                            remaining_budget,
+                            diag.verify_reason
+                        ));
+                        if diag.stderr_summary.is_empty() {
+                            if let Some(prev) = &last_failure_diag {
+                                diag.stderr_summary = prev.stderr_summary.clone();
+                            }
+                        }
+                        last_failure_diag = Some(diag);
+                    }
                     break;
                 }
             }
@@ -863,6 +1000,7 @@ async fn do_concat(
                     all_durations_known,
                     total_input_size,
                     input_has_audio,
+                    Some(&probed_segments[0].1),
                     total_trimmed_secs,
                     config.merge_max_loss_seconds,
                     config.merge_min_duration_ratio,
@@ -883,6 +1021,20 @@ async fn do_concat(
 
                 if ok_2c {
                     verified_2c = Some((trims_applied, total_trimmed_secs, check_2c));
+                } else {
+                    stage_notes.push(format!(
+                        "阶段 2C 截除后 TS 拼接：{}",
+                        check_2c
+                            .failure_reason
+                            .as_deref()
+                            .unwrap_or("未通过完整性校验")
+                    ));
+                    last_failure_diag = None;
+                    last_concat_check = Some(check_2c);
+                    last_concat_time = concat_2c.last_progress_secs;
+                    if !concat_2c.stderr_summary.is_empty() {
+                        last_concat_stderr = concat_2c.stderr_summary;
+                    }
                 }
             }
         }
@@ -916,6 +1068,7 @@ async fn do_concat(
                 config.merge_max_loss_seconds,
             );
             edit_html_bounded(&bot, msg.chat.id, progress_msg.id, prompt).await;
+            *terminal_reported = true;
             info!(
                 total_trimmed_secs = total_trimmed_secs,
                 "Bounded tail-trim candidate verified in temp dir; awaiting user MERGE_ALLOW_AUTO_TRIM confirmation"
@@ -930,13 +1083,19 @@ async fn do_concat(
     // ── 阶段 3：无法无损修复，先彻底清理临时目录再给出精确诊断报告（绝不产出残损文件）──
     drop(temp_dir);
 
+    let stage_summary = if stage_notes.is_empty() {
+        String::new()
+    } else {
+        format!("\n• {}", stage_notes.join("\n• "))
+    };
+
     let (suspected_label, approx_pos, reason_text, stderr_text) = match last_failure_diag {
         Some(diag) => (
             Some(format!("#{} {}", diag.segment_index, diag.filename)),
             diag.last_progress_secs,
             format!(
-                "分段 #{} 在无损重封装或有界片尾截除（≤{}s）后仍无法完整修复，疑似中段存在较长损坏区间",
-                diag.segment_index, config.merge_max_loss_seconds
+                "分段 #{} 无损修复失败（{}）{stage_summary}",
+                diag.segment_index, diag.verify_reason
             ),
             diag.stderr_summary,
         ),
@@ -945,7 +1104,12 @@ async fn do_concat(
                 .as_ref()
                 .and_then(|c| c.failure_reason.clone())
                 .unwrap_or_else(|| "拼接后输出未通过严格流与时长校验".to_string());
-            (None, last_concat_time, reason, last_concat_stderr)
+            (
+                None,
+                last_concat_time,
+                format!("{reason}{stage_summary}"),
+                last_concat_stderr,
+            )
         }
     };
 
@@ -958,6 +1122,7 @@ async fn do_concat(
     );
 
     edit_html_bounded(&bot, msg.chat.id, progress_msg.id, failure_html).await;
+    *terminal_reported = true;
 
     warn!("Lossless concat failed validation; temporary directory cleaned without partial output");
     Err(AppError::MergeValidationFailed {
@@ -999,6 +1164,8 @@ async fn publish_and_report_success(
 }
 
 /// 验证单个中间 `.ts` 文件是否非空、FFprobe 可正常解析视频流且保留时长达标（同时响应取消信号）。
+///
+/// 返回 `Ok(None)` 表示校验通过；返回 `Ok(Some(reason))` 表示校验未通过并附带具体原因。
 async fn verify_ts_segment(
     ts_path: &Path,
     step: &FfmpegStepOutcome,
@@ -1006,32 +1173,48 @@ async fn verify_ts_segment(
     min_duration_ratio: f64,
     ffprobe_timeout_secs: u64,
     cancel_rx: &watch::Receiver<bool>,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     if *cancel_rx.borrow() {
         return Err(AppError::Cancelled.into());
     }
     if !step.is_success() {
-        return Ok(false);
+        return Ok(Some(format!("FFmpeg 退出码非零 ({:?})", step.exit_code)));
     }
     let size = std::fs::symlink_metadata(ts_path)
         .ok()
         .filter(|m| m.file_type().is_file())
         .map_or(0, |m| m.len());
     if size == 0 {
-        return Ok(false);
+        return Ok(Some("输出 TS 文件为空 (0 B)".to_string()));
     }
     let probe = match probe_media_cancellable(ts_path, ffprobe_timeout_secs, cancel_rx).await {
         Ok(p) => p,
         Err(e) if is_cancelled_err(&e) => return Err(e),
-        Err(_) => return Ok(false),
+        Err(e) => {
+            return Ok(Some(format!(
+                "FFprobe 无法解析输出 TS（{}）",
+                sanitize_user_error(&e)
+            )));
+        }
     };
     if !probe.has_video() || probe.duration_secs <= 0.0 {
-        return Ok(false);
+        return Ok(Some(format!(
+            "输出 TS 缺少有效视频流或时长无效（视频轨: {}, 时长: {:.1}s）",
+            probe.has_video(),
+            probe.duration_secs
+        )));
     }
     if expected_duration > 0.0 && probe.duration_secs < expected_duration * min_duration_ratio {
-        return Ok(false);
+        let ratio_pct = (probe.duration_secs / expected_duration) * 100.0;
+        return Ok(Some(format!(
+            "输出 TS 时长不足：实际 {} / 期望 {}（{:.1}%，最低要求 {:.0}%）",
+            format_duration(probe.duration_secs),
+            format_duration(expected_duration),
+            ratio_pct,
+            min_duration_ratio * 100.0
+        )));
     }
-    Ok(true)
+    Ok(None)
 }
 
 async fn record_forced_kill_if_needed(state: &SharedState, task_id: u64, step: &FfmpegStepOutcome) {

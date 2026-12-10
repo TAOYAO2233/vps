@@ -72,6 +72,7 @@ pub async fn callback_handler(
     // 也不读写 menu_sessions，彻底消除队头阻塞并防止覆盖文件选择器上下文。
     let uses_menu_session = !(data.starts_with("stop_yt_")
         || data.starts_with("stop_excl_")
+        || data.starts_with("tasks_page_")
         || data.starts_with("pending_")
         || data.starts_with("history_yt_")
         || data.starts_with("resend_yt_")
@@ -105,11 +106,21 @@ pub async fn callback_handler(
             alert_text = alert_text.chars().take(184).collect::<String>() + "…";
         }
 
-        let _ = bot
+        if bot
             .answer_callback_query(&q.id)
             .text(alert_text)
             .show_alert(true)
+            .await
+            .is_err()
+        {
+            // 若该回调此前已应答（如先弹出即时提示再刷新面板失败）或已过期，降级发送聊天错误消息
+            let _ = actions::send_html_bounded(
+                &bot,
+                msg.chat.id,
+                format!("❌ {}", crate::utils::format::escape_html(&safe_user_text)),
+            )
             .await;
+        }
     }
 
     Ok(())
@@ -130,8 +141,8 @@ async fn dispatch_callback(
         let page = raw_page
             .parse::<usize>()
             .map_err(|_| crate::errors::AppError::invalid_argument("页码无效"))?;
-        bot.answer_callback_query(&q.id).await?;
         crate::bot::commands::render_pending_panel(bot, msg, &state, &config, page, true).await?;
+        bot.answer_callback_query(&q.id).await?;
         return Ok(());
     }
     if let Some(task_id) = data.strip_prefix("pending_resume_") {
@@ -152,13 +163,13 @@ async fn dispatch_callback(
         return Ok(());
     }
     if let Some(task_id) = data.strip_prefix("pending_dropask_") {
-        bot.answer_callback_query(&q.id).await?;
         bot.send_message(msg.chat.id, "确认放弃这条上传恢复记录？这不会删除 YouTube 上的视频。")
             .reply_markup(InlineKeyboardMarkup::new(vec![vec![
                 InlineKeyboardButton::callback("确认放弃", format!("pending_drop_{task_id}")),
                 InlineKeyboardButton::callback("取消", "pending_noop"),
             ]]))
             .await?;
+        bot.answer_callback_query(&q.id).await?;
         return Ok(());
     }
     if data == "pending_noop" {
@@ -202,7 +213,7 @@ async fn dispatch_callback(
         let cfg_bg = Arc::clone(&config);
         let restore_id = id.to_string();
         TaskManager::new(Arc::clone(&state))
-            .start_exclusive("恢复回收站文件", move |_task_id, cancel_rx| async move {
+            .start_exclusive_in_chat(Some(msg.chat.id.0), "恢复回收站文件", move |_task_id, cancel_rx| async move {
                 let store = TrashStore::new(cfg_bg.base_dir.clone(), cfg_bg.trash_retention_days);
                 let res = tokio::task::spawn_blocking(move || store.restore(&restore_id, &cancel_rx)).await;
                 match res {
@@ -214,7 +225,23 @@ async fn dispatch_callback(
                         let _ = bot_bg
                             .send_message(msg_bg.chat.id, format!("✅ 已恢复：{restored_name}"))
                             .await;
-                        let _ = render_trash_panel(&bot_bg, &msg_bg, &state_bg, &cfg_bg, 0, true).await;
+                        if let Err(refresh_err) =
+                            render_trash_panel(&bot_bg, &msg_bg, &state_bg, &cfg_bg, 0, true).await
+                        {
+                            warn!(
+                                error = %redact_secrets(&refresh_err.to_string()),
+                                "Trash panel refresh failed after file restore"
+                            );
+                            let _ = actions::send_html_bounded(
+                                &bot_bg,
+                                msg_bg.chat.id,
+                                format!(
+                                    "ℹ️ 文件已恢复成功，但旧回收站面板未能自动刷新（{}）。请勿重复点击恢复，可重新打开回收站查看最新列表。",
+                                    crate::utils::format::escape_html(&sanitize_user_error(&refresh_err))
+                                ),
+                            )
+                            .await;
+                        }
                         Ok(())
                     }
                     Ok(Err(e)) if e.downcast_ref::<crate::errors::AppError>() == Some(&crate::errors::AppError::Cancelled) => {
@@ -242,8 +269,8 @@ async fn dispatch_callback(
     }
 
     if data == "menu_trash" {
-        bot.answer_callback_query(&q.id).await?;
         render_trash_panel(bot, msg, &state, &config, 0, true).await?;
+        bot.answer_callback_query(&q.id).await?;
         return Ok(());
     }
 
@@ -251,8 +278,8 @@ async fn dispatch_callback(
         let page = raw_page
             .parse::<usize>()
             .map_err(|_| crate::errors::AppError::invalid_argument("回收站页码无效"))?;
-        bot.answer_callback_query(&q.id).await?;
         render_trash_panel(bot, msg, &state, &config, page, true).await?;
+        bot.answer_callback_query(&q.id).await?;
         return Ok(());
     }
 
@@ -266,13 +293,12 @@ async fn dispatch_callback(
             .await
             .map_err(|e| anyhow::anyhow!("回收站列表读取线程异常: {e}"))??;
         if entries.is_empty() {
-            bot.answer_callback_query(&q.id).text("回收站已清空。").await?;
             render_trash_panel(bot, msg, &state, &config, 0, true).await?;
+            bot.answer_callback_query(&q.id).text("回收站已清空。").await?;
             return Ok(());
         }
         let bytes = entries.iter().fold(0_u64, |sum, entry| sum.saturating_add(entry.size));
         let token = TrashStore::snapshot_token(&entries);
-        bot.answer_callback_query(&q.id).await?;
         bot.edit_message_text(msg.chat.id, msg.id, format!(
             "⚠️ <b>确认永久清空回收站？</b>\n\n将删除 <b>{}</b> 个文件，约 <b>{}</b>。\n此操作无法恢复。",
             entries.len(), format_file_size_bytes(bytes)
@@ -283,6 +309,7 @@ async fn dispatch_callback(
                 vec![InlineKeyboardButton::callback("取消，返回回收站", "menu_trash")],
             ]))
             .await?;
+        bot.answer_callback_query(&q.id).await?;
         return Ok(());
     }
 
@@ -309,7 +336,7 @@ async fn dispatch_callback(
         let expected = token.to_string();
         // 纳入独占任务后台执行并立即释放聊天处理器，避免阻塞同一聊天的 /stop 与停止按钮
         TaskManager::new(Arc::clone(&state))
-            .start_exclusive("清空回收站", move |_task_id, cancel_rx| async move {
+            .start_exclusive_in_chat(Some(msg.chat.id.0), "清空回收站", move |_task_id, cancel_rx| async move {
                 let store = TrashStore::new(cfg_bg.base_dir.clone(), cfg_bg.trash_retention_days);
                 let report = tokio::task::spawn_blocking(move || store.clear_all(&expected, &cancel_rx)).await;
                 match report {
@@ -321,23 +348,42 @@ async fn dispatch_callback(
                         } else {
                             "⚠️ <b>回收站部分清理失败</b>"
                         };
-                        let _ = bot_bg
-                            .edit_message_text(
-                                msg_bg.chat.id,
-                                msg_bg.id,
-                                format!(
-                                    "{heading}\n已清理：{} 个\n释放空间：{}\n失败：{} 个\n未处理：{} 个",
-                                    report.removed,
-                                    format_file_size_bytes(report.freed_bytes),
-                                    report.failed,
-                                    report.remaining,
-                                ),
-                            )
+                        let summary_html = format!(
+                            "{heading}\n已清理：{} 个\n释放空间：{}\n失败：{} 个\n未处理：{} 个",
+                            report.removed,
+                            format_file_size_bytes(report.freed_bytes),
+                            report.failed,
+                            report.remaining,
+                        );
+                        let back_kb = InlineKeyboardMarkup::new(vec![vec![
+                            InlineKeyboardButton::callback("返回回收站", "menu_trash"),
+                        ]]);
+                        if let Err(edit_err) = bot_bg
+                            .edit_message_text(msg_bg.chat.id, msg_bg.id, &summary_html)
                             .parse_mode(teloxide::types::ParseMode::Html)
-                            .reply_markup(InlineKeyboardMarkup::new(vec![vec![
-                                InlineKeyboardButton::callback("返回回收站", "menu_trash"),
-                            ]]))
-                            .await;
+                            .reply_markup(back_kb.clone())
+                            .await
+                        {
+                            if !matches!(
+                                edit_err,
+                                teloxide::RequestError::Api(teloxide::ApiError::MessageNotModified)
+                            ) {
+                                warn!(
+                                    error = %redact_secrets(&edit_err.to_string()),
+                                    "Failed to edit trash clear result panel; sending fallback message"
+                                );
+                                let _ = bot_bg
+                                    .send_message(
+                                        msg_bg.chat.id,
+                                        format!(
+                                            "{summary_html}\n\nℹ️ 原确认面板未能原地更新，请勿重复执行清空。"
+                                        ),
+                                    )
+                                    .parse_mode(teloxide::types::ParseMode::Html)
+                                    .reply_markup(back_kb)
+                                    .await;
+                            }
+                        }
                         if report.cancelled {
                             return Err(crate::errors::AppError::Cancelled.into());
                         }
@@ -369,8 +415,8 @@ async fn dispatch_callback(
 
     if let Some(page) = data.strip_prefix("history_yt_") {
         let page = page.parse::<usize>().map_err(|_| crate::errors::AppError::invalid_argument("历史页码无效"))?;
-        bot.answer_callback_query(&q.id).await?;
         crate::bot::commands::render_upload_history(bot, msg, &state, page).await?;
+        bot.answer_callback_query(&q.id).await?;
         return Ok(());
     }
 
@@ -407,6 +453,12 @@ async fn dispatch_callback(
         return Ok(());
     }
 
+    if let Some(raw_page) = data.strip_prefix("tasks_page_") {
+        let page = raw_page.parse::<usize>().unwrap_or(0);
+        crate::bot::commands::render_tasks_panel(bot, msg.chat.id, Some(msg.id), &state, page).await?;
+        bot.answer_callback_query(&q.id).await?;
+        return Ok(());
+    }
     if let Some(task_id) = data.strip_prefix("stop_yt_") {
         let stopped = TaskManager::new(Arc::clone(&state)).request_stop_youtube(task_id).await;
         bot.answer_callback_query(&q.id)
@@ -429,8 +481,8 @@ async fn dispatch_callback(
 
     // ── 返回主菜单 ─────────────────────────────────────────────────────────────
     if data == "menu_main" {
-        bot.answer_callback_query(&q.id).await?;
         render_main_menu(bot, msg, &state, &config).await?;
+        bot.answer_callback_query(&q.id).await?;
         return Ok(());
     }
 
@@ -449,8 +501,11 @@ async fn dispatch_callback(
 
     if let Some(token) = data.strip_prefix("confirm_del_") {
         let batch_opt = {
-            let mut s = state.write().await;
-            s.take_pending_delete(token)
+            let s = state.read().await;
+            s.pending_delete
+                .as_ref()
+                .filter(|b| b.token == token)
+                .cloned()
         };
         let Some(batch) = batch_opt else {
             bot.answer_callback_query(&q.id)
@@ -461,8 +516,9 @@ async fn dispatch_callback(
             return Ok(());
         };
 
+        actions::delete::start_delete(bot, msg, Arc::clone(&state), config, batch).await?;
+        let _ = state.write().await.take_pending_delete(token);
         bot.answer_callback_query(&q.id).await?;
-        actions::delete::start_delete(bot, msg, state, config, batch).await?;
         return Ok(());
     }
 
@@ -477,8 +533,8 @@ async fn dispatch_callback(
             s.pending_delete = None;
             s.current_snapshot = None;
         }
-        bot.answer_callback_query(&q.id).await?;
         render_file_selector(bot, msg, &state, &config, &action, 0).await?;
+        bot.answer_callback_query(&q.id).await?;
         return Ok(());
     }
 
@@ -497,8 +553,8 @@ async fn dispatch_callback(
                 return Ok(());
             };
 
-            bot.answer_callback_query(&q.id).await?;
             render_file_selector(bot, msg, &state, &config, &action, page).await?;
+            bot.answer_callback_query(&q.id).await?;
             return Ok(());
         }
     }
@@ -539,8 +595,8 @@ async fn dispatch_callback(
                 s.clear_selections(&action);
                 s.pending_delete = None;
             }
-            bot.answer_callback_query(&q.id).await?;
             render_file_selector(bot, msg, &state, &config, &action, 0).await?;
+            bot.answer_callback_query(&q.id).await?;
             return Ok(());
         }
     }
@@ -578,8 +634,8 @@ async fn dispatch_callback(
                 s.clear_selections(&action);
                 s.pending_delete = None;
             }
-            bot.answer_callback_query(&q.id).await?;
             render_file_selector(bot, msg, &state, &config, &action, 0).await?;
+            bot.answer_callback_query(&q.id).await?;
             return Ok(());
         }
     }
@@ -595,7 +651,13 @@ async fn dispatch_callback(
             let mut paths = Vec::new();
             for entry in &snap.entries[paginator.range()] {
                 if !entry.is_dir {
-                    paths.push(path_guard.safe_join(&snap.dir, &entry.name)?);
+                    if action == ActionType::Delete {
+                        if let Ok(safe_path) = path_guard.safe_join_no_symlink(&snap.dir, &entry.name) {
+                            paths.push(safe_path);
+                        }
+                    } else {
+                        paths.push(path_guard.safe_join(&snap.dir, &entry.name)?);
+                    }
                 }
             }
             {
@@ -606,8 +668,8 @@ async fn dispatch_callback(
                 }
                 s.pending_delete = None;
             }
-            bot.answer_callback_query(&q.id).await?;
             render_file_selector(bot, msg, &state, &config, &action, page).await?;
+            bot.answer_callback_query(&q.id).await?;
             return Ok(());
         }
     }
@@ -617,8 +679,8 @@ async fn dispatch_callback(
             let action = parts[0].parse::<ActionType>()?;
             let Some(_) = verify_snapshot_or_refresh(bot, q, msg, &state, &config, &path_guard, &action, parts[1]).await? else { return Ok(()); };
             state.write().await.clear_selections(&action);
-            bot.answer_callback_query(&q.id).await?;
             render_file_selector(bot, msg, &state, &config, &action, 0).await?;
+            bot.answer_callback_query(&q.id).await?;
             return Ok(());
         }
     }
@@ -648,15 +710,19 @@ async fn dispatch_callback(
                 return Ok(());
             }
 
-            let safe_path = path_guard.safe_join(&snap.dir, &entry.name)?;
+            let safe_path = if action == ActionType::Delete {
+                path_guard.safe_join_no_symlink(&snap.dir, &entry.name)?
+            } else {
+                path_guard.safe_join(&snap.dir, &entry.name)?
+            };
             {
                 let mut s = state.write().await;
                 s.toggle_selection(&action, safe_path);
                 s.pending_delete = None;
             }
 
-            bot.answer_callback_query(&q.id).await?;
             render_file_selector(bot, msg, &state, &config, &action, page).await?;
+            bot.answer_callback_query(&q.id).await?;
             return Ok(());
         }
     }
@@ -685,7 +751,11 @@ async fn dispatch_callback(
                 return Ok(());
             }
 
-            let safe_path = path_guard.safe_join(&snap.dir, &entry.name)?;
+            let safe_path = if action == ActionType::Delete {
+                path_guard.safe_join_no_symlink(&snap.dir, &entry.name)?
+            } else {
+                path_guard.safe_join(&snap.dir, &entry.name)?
+            };
 
             match action {
                 ActionType::Browse => {
@@ -700,15 +770,23 @@ async fn dispatch_callback(
                                 .await
                         {
                             warn!(error = %redact_secrets(&e.to_string()), "Browse probe failed");
+                            let _ = actions::send_html_bounded(
+                                &bot_bg,
+                                msg_bg.chat.id,
+                                format!(
+                                    "❌ 查看文件详情失败：{}",
+                                    crate::utils::format::escape_html(&sanitize_user_error(&e))
+                                ),
+                            )
+                            .await;
                         }
                     });
                 }
                 ActionType::Stream => {
-                    bot.answer_callback_query(&q.id).await?;
                     actions::stream::start_stream(bot, msg, state, config, safe_path).await?;
+                    bot.answer_callback_query(&q.id).await?;
                 }
                 ActionType::Youtube => {
-                    bot.answer_callback_query(&q.id).await?;
                     actions::youtube::start_youtube_uploads(
                         bot,
                         msg,
@@ -717,6 +795,7 @@ async fn dispatch_callback(
                         vec![safe_path],
                     )
                     .await?;
+                    bot.answer_callback_query(&q.id).await?;
                 }
                 _ => {
                     bot.answer_callback_query(&q.id).await?;
@@ -792,7 +871,6 @@ async fn dispatch_callback(
                         return Ok(());
                     }
 
-                    bot.answer_callback_query(&q.id).await?;
                     actions::delete::render_delete_confirmation(
                         bot,
                         msg,
@@ -801,9 +879,9 @@ async fn dispatch_callback(
                         selected_files,
                     )
                     .await?;
+                    bot.answer_callback_query(&q.id).await?;
                 }
                 ActionType::Youtube => {
-                    bot.answer_callback_query(&q.id).await?;
                     actions::youtube::start_youtube_uploads(
                         bot,
                         msg,
@@ -812,15 +890,16 @@ async fn dispatch_callback(
                         selected_files,
                     )
                     .await?;
+                    bot.answer_callback_query(&q.id).await?;
                 }
                 ActionType::Concat => {
-                    bot.answer_callback_query(&q.id).await?;
                     actions::concat::start_concat(bot, msg, state, config, selected_files).await?;
+                    bot.answer_callback_query(&q.id).await?;
                 }
                 ActionType::Convert => {
-                    bot.answer_callback_query(&q.id).await?;
                     actions::convert::start_convert(bot, msg, state, config, selected_files)
                         .await?;
+                    bot.answer_callback_query(&q.id).await?;
                 }
                 _ => {
                     bot.answer_callback_query(&q.id).await?;

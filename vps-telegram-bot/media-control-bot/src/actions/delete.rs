@@ -121,7 +121,7 @@ pub async fn start_delete(
     let state_for_clear = Arc::clone(&state);
 
     task_manager
-        .start_exclusive("移入回收站", move |task_id, cancel_rx| {
+        .start_exclusive_in_chat(Some(msg.chat.id.0), "移入回收站", move |task_id, cancel_rx| {
             let bot = bot_clone.clone();
             let msg = msg_clone.clone();
             let state_inner = Arc::clone(&state);

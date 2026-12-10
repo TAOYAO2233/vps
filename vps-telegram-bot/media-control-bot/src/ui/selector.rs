@@ -193,11 +193,12 @@ pub async fn render_file_selector(
         .strip_prefix(&canonical_base)
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| current_dir.to_string_lossy().to_string());
-    let display_path = if rel_path.is_empty() || rel_path == "." {
+    let raw_display_path = if rel_path.is_empty() || rel_path == "." {
         "🏠".to_string()
     } else {
         format!("🏠/{rel_path}")
     };
+    let display_path = truncate_display_text(&raw_display_path, 240);
 
     let mut header = format!(
         "📂 路径: <code>{}</code>\n\
@@ -208,15 +209,24 @@ pub async fn render_file_selector(
         paginator.total_pages()
     );
     if !search_query.is_empty() {
-        header.push_str(&format!("\n🔎 筛选: <code>{}</code>（/clearfilter 清除）", escape_html(&search_query)));
+        let short_query = truncate_display_text(&search_query, 80);
+        header.push_str(&format!(
+            "\n🔎 筛选: <code>{}</code>（/clearfilter 清除）",
+            escape_html(&short_query)
+        ));
     }
 
-    // 合并模式下展示严格按用户点击顺序排列的分段预览
+    // 合并模式下展示严格按用户点击顺序排列的分段预览（先限制原始长度再转义，防止截断破坏 HTML）
     if action == &ActionType::Concat && !ordered_selections.is_empty() {
         header.push_str("\n📋 <b>已选拼接顺序（严格按点击先后）</b>:");
         for (ord, p) in ordered_selections.iter().take(6).enumerate() {
             let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
-            header.push_str(&format!("\n  {}. <code>{}</code>", ord + 1, escape_html(fname)));
+            let short_fname = truncate_display_text(fname, 120);
+            header.push_str(&format!(
+                "\n  {}. <code>{}</code>",
+                ord + 1,
+                escape_html(&short_fname)
+            ));
         }
         if ordered_selections.len() > 6 {
             header.push_str(&format!(
@@ -231,7 +241,11 @@ pub async fn render_file_selector(
         s.cleanup_active_task();
         s.cleanup_youtube_pool();
         if let Some(name) = s.active_task_name() {
-            header.push_str(&format!("\n🔒 独占任务: <code>{}</code>", escape_html(name)));
+            let short_task = truncate_display_text(name, 80);
+            header.push_str(&format!(
+                "\n🔒 独占任务: <code>{}</code>",
+                escape_html(&short_task)
+            ));
         }
         let upload_count = s.active_youtube_count();
         if upload_count > 0 {
@@ -241,10 +255,6 @@ pub async fn render_file_selector(
 
     if listing.is_empty() {
         header.push_str("\n\n⚠️ 当前目录下既无子文件夹也无支持的视频文件。");
-    }
-
-    if header.chars().count() > 3900 {
-        header = header.chars().take(3880).collect::<String>() + "\n…";
     }
 
     if let Err(err) = bot
@@ -262,4 +272,15 @@ pub async fn render_file_selector(
     }
 
     Ok(())
+}
+
+/// 在 HTML 转义前按字符数安全截断原始显示文本，确保最终拼装的标签与实体完整且远低于 Telegram 4096 上限。
+fn truncate_display_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let keep = max_chars.saturating_sub(1);
+        let head: String = text.chars().take(keep).collect();
+        format!("{head}…")
+    }
 }

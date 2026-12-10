@@ -39,10 +39,10 @@ pub const PROGRESS_MIN_DELTA: f64 = 1.0;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// 有界错误摘要最多保留的诊断行数。
-const MAX_STDERR_SUMMARY_LINES: usize = 14;
+const MAX_STDERR_SUMMARY_LINES: usize = 20;
 
 /// 单条错误摘要行的最大字符长度。
-const MAX_STDERR_LINE_CHARS: usize = 240;
+const MAX_STDERR_LINE_CHARS: usize = 300;
 
 /// 合并/重封装单步 FFmpeg 无活动停滞超时上限（5 分钟无任何 stderr/进度输出即判定卡死回收）。
 const FFMPEG_STEP_STALL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -162,10 +162,35 @@ impl<R: AsyncRead + Unpin> FfmpegLines<R> {
     }
 }
 
+/// 判断字符串是否仅为孤立的 FFmpeg 模块前缀（如 `[flv @ 0x55e1e42c2940]`）。
+fn is_bare_ffmpeg_module_prefix(s: &str) -> bool {
+    s.starts_with('[') && s.ends_with(']') && s.find(']') == Some(s.len().saturating_sub(1))
+}
+
+/// 过滤 FFmpeg 模板提示行，并剥离行尾冗长的版本升级提示语，避免挤占真实错误诊断空间。
+fn clean_ffmpeg_boilerplate(line: &str) -> Option<&str> {
+    if line.contains("If you want to help, upload a sample of this file to")
+        || line.contains("contact the ffmpeg-devel mailing list")
+    {
+        return None;
+    }
+
+    let stripped = match line.find("Update your FFmpeg version to the newest one from Git.") {
+        Some(pos) => line[..pos].trim_end(),
+        None => line,
+    };
+
+    if stripped.is_empty() || is_bare_ffmpeg_module_prefix(stripped) {
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
 /// 有界且自动脱敏的 FFmpeg `stderr` 收集器。
 #[derive(Debug, Default)]
 pub struct BoundedStderrCollector {
-    lines: VecDeque<String>,
+    lines: VecDeque<(String, usize)>,
     last_progress_secs: Option<f64>,
 }
 
@@ -179,7 +204,7 @@ impl BoundedStderrCollector {
         }
     }
 
-    /// 吸收一行原始 `stderr` 文本：提取进度时间戳，并将非刷屏诊断行脱敏截断后存入环形缓冲。
+    /// 吸收一行原始 `stderr` 文本：提取进度时间戳，清理刷屏模板提示，并对重复诊断行折叠计数。
     pub fn push_line(&mut self, raw_line: &str) {
         if let Some(secs) = parse_progress_time(raw_line) {
             if secs.is_finite() && secs >= 0.0 {
@@ -195,7 +220,11 @@ impl BoundedStderrCollector {
             return;
         }
 
-        let redacted = redact_secrets(trimmed);
+        let Some(cleaned) = clean_ffmpeg_boilerplate(trimmed) else {
+            return;
+        };
+
+        let redacted = redact_secrets(cleaned);
         let mut bounded = String::new();
         for (idx, ch) in redacted.chars().enumerate() {
             if idx >= MAX_STDERR_LINE_CHARS {
@@ -205,10 +234,17 @@ impl BoundedStderrCollector {
             bounded.push(ch);
         }
 
+        if let Some(pos) = self.lines.iter().position(|(existing, _)| existing == &bounded) {
+            if let Some((text, count)) = self.lines.remove(pos) {
+                self.lines.push_back((text, count.saturating_add(1)));
+            }
+            return;
+        }
+
         if self.lines.len() >= MAX_STDERR_SUMMARY_LINES {
             self.lines.pop_front();
         }
-        self.lines.push_back(bounded);
+        self.lines.push_back((bounded, 1));
     }
 
     /// 返回观测到的最后媒体处理时间位置（秒）。
@@ -217,12 +253,18 @@ impl BoundedStderrCollector {
         self.last_progress_secs
     }
 
-    /// 输出拼接后的有界脱敏错误摘要。
+    /// 输出拼接后的有界脱敏错误摘要（重复行自动附带 `(×N)` 次数标注）。
     #[must_use]
     pub fn summary(&self) -> String {
         self.lines
             .iter()
-            .cloned()
+            .map(|(line, count)| {
+                if *count > 1 {
+                    format!("{line} (×{count})")
+                } else {
+                    line.clone()
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -964,6 +1006,31 @@ mod tests {
         let summary = c.summary();
         assert!(!summary.contains("fake_stream_secret_xyz"));
         assert_eq!(summary.lines().count(), MAX_STDERR_SUMMARY_LINES);
+    }
+
+    #[test]
+    fn test_bounded_stderr_collector_deduplicates_and_strips_boilerplate() {
+        let mut c = BoundedStderrCollector::new();
+        for _ in 0..25 {
+            c.push_line(
+                "[flv @ 0x55e1e42c2940] Video codec (c) is not implemented. Update your FFmpeg version to the newest one from Git. If the problem still occurs, it means that your file has a feature which has not been implemented.",
+            );
+            c.push_line(
+                "[flv @ 0x55e1e42c2940] If you want to help, upload a sample of this file to https://streams.videolan.org/upload/ and contact the ffmpeg-devel mailing list. (ffmpeg-devel@ffmpeg.org)",
+            );
+            c.push_line(
+                "[flv @ 0x55e1e42c2940] Update your FFmpeg version to the newest one from Git.",
+            );
+        }
+        c.push_line("[mpegts @ 0x55e1e42c9999] H.264 bitstream malformed, no startcode found");
+
+        let summary = c.summary();
+        assert!(!summary.contains("streams.videolan.org"));
+        assert!(!summary.contains("Update your FFmpeg version"));
+        assert!(!summary.lines().any(|l| l == "[flv @ 0x55e1e42c2940]"));
+        assert!(summary.contains("Video codec (c) is not implemented. (×25)"));
+        assert!(summary.contains("H.264 bitstream malformed, no startcode found"));
+        assert_eq!(summary.lines().count(), 2);
     }
 
     #[tokio::test]

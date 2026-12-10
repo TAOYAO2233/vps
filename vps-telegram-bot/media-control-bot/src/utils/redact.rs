@@ -7,6 +7,7 @@
 //!    [`RedactingMakeWriter`]，在字节流按行/按空白边界重组后执行运行时秘密字典匹配与格式正则兜底，
 //!    覆盖 `pretty`、`json`、多行异常链、第三方库调试日志以及跨写入块（chunked write）场景。
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -93,10 +94,19 @@ static GOOGLE_REFRESH_TOKEN_REGEX: Lazy<Regex> =
 static GOOGLE_CLIENT_SECRET_REGEX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\bGOCSPX-[A-Za-z0-9._-]{10,}").unwrap());
 
-/// 匹配 JSON（含转义 JSON）中的敏感键值字段（支持值内含转义字符）
-static JSON_SECRET_FIELD_REGEX: Lazy<Regex> = Lazy::new(|| {
+/// 匹配嵌套一层转义 JSON（如 `LOG_FORMAT=json` 日志消息内部 `\"key\":\"val\"`）中的敏感键值字段：
+/// 完整识别值内部二次转义的引号 `\\\"` 与反斜杠 `\\\\`，遇到真正闭合的 `\"` 立即停止且不吞噬后续诊断字段。
+static ESCAPED_JSON_SECRET_FIELD_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?i)(\\*")(access_token|refresh_token|id_token|client_secret|bot_token|stream_key|rtmp_url|session_uri|password|api_key|authorization|proxy_url)(\\*"\s*:\s*\\*")((?:[^"\\]|\\.)+)(\\*")"#,
+        r#"(?i)(\\")(access_token|refresh_token|id_token|client_secret|bot_token|stream_key|rtmp_url|session_uri|password|api_key|authorization|proxy_url)(\\"\s*:\s*\\")((?:[^"\\]|\\\\\\"|\\\\\\\\|\\\\[^"\\]|\\[^"\\])+?)(\\")"#,
+    )
+    .unwrap()
+});
+
+/// 匹配普通 JSON 中的敏感键值字段（支持值内部包含转义引号 `\"`，要求键名前的引号未被反斜杠转义）
+static PLAIN_JSON_SECRET_FIELD_REGEX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?i)(^|[^\\])(")(access_token|refresh_token|id_token|client_secret|bot_token|stream_key|rtmp_url|session_uri|password|api_key|authorization|proxy_url)("\s*:\s*")((?:[^"\\]|\\.)+)(")"#,
     )
     .unwrap()
 });
@@ -111,11 +121,18 @@ static QUERY_SECRET_PARAM_REGEX: Lazy<Regex> = Lazy::new(|| {
 
 // ── 运行时秘密注册接口 ─────────────────────────────────────────────────────────
 
-/// 向指定秘密列表中插入秘密及其 JSON 转义变体（保持按长度降序且去重）。
-fn insert_secret_variants(list: &mut Vec<String>, raw: &str) {
+/// 临时会话/短期令牌环缓冲上限（FIFO 淘汰，绝不挤出长期核心密钥）
+const MAX_EPHEMERAL_SECRETS: usize = 256;
+
+/// 临时运行时秘密注册表（YouTube session_uri、短期 OAuth access_token 等）
+static EPHEMERAL_SECRETS: Lazy<RwLock<VecDeque<String>>> =
+    Lazy::new(|| RwLock::new(VecDeque::new()));
+
+/// 构造原值及其 JSON 转义变体列表。
+fn secret_variants(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == REDACTED {
-        return;
+        return Vec::new();
     }
 
     let mut candidates = vec![trimmed.to_string()];
@@ -127,6 +144,15 @@ fn insert_secret_variants(list: &mut Vec<String>, raw: &str) {
             }
         }
     }
+    candidates
+}
+
+/// 向指定永久秘密列表中插入秘密及其 JSON 转义变体（保持按长度降序且去重）。
+fn insert_secret_variants(list: &mut Vec<String>, raw: &str) {
+    let candidates = secret_variants(raw);
+    if candidates.is_empty() {
+        return;
+    }
 
     for candidate in candidates {
         if !list.iter().any(|existing| existing == &candidate) {
@@ -134,20 +160,49 @@ fn insert_secret_variants(list: &mut Vec<String>, raw: &str) {
         }
     }
 
-    // 较长字符串优先替换，防止子串先行替换导致残余尾巴泄露，并限制总条目数防止无界增长
+    // 较长字符串优先替换，防止子串先行替换导致残余尾巴泄露
     list.sort_by_key(|b| std::cmp::Reverse(b.len()));
     if list.len() > MAX_RUNTIME_SECRETS {
         list.truncate(MAX_RUNTIME_SECRETS);
     }
 }
 
-/// 注册单个精确秘密值（如 `BOT_TOKEN`、`client_secret`、`refresh_token`、`access_token`）。
+/// 向临时秘密 FIFO 环缓冲中插入秘密及其 JSON 转义变体，满容量时仅淘汰最旧的临时项。
+fn insert_ephemeral_variants(queue: &mut VecDeque<String>, raw: &str) {
+    for candidate in secret_variants(raw) {
+        if let Some(pos) = queue.iter().position(|existing| existing == &candidate) {
+            queue.remove(pos);
+        }
+        if queue.len() >= MAX_EPHEMERAL_SECRETS {
+            queue.pop_front();
+        }
+        queue.push_back(candidate);
+    }
+}
+
+/// 注册短期临时秘密值（如 OAuth `access_token`），写入 FIFO 临时环缓冲，绝不挤出长期核心密钥。
+pub fn register_ephemeral_secret(secret: &str) {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = EPHEMERAL_SECRETS.write() {
+        insert_ephemeral_variants(&mut guard, trimmed);
+    }
+}
+
+/// 注册单个长期核心秘密值（如 `BOT_TOKEN`、`client_secret`、`refresh_token`）。
 pub fn register_secret(secret: &str) {
-    if secret.trim().is_empty() {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.starts_with("ya29.") {
+        register_ephemeral_secret(trimmed);
         return;
     }
     if let Ok(mut guard) = GLOBAL_SECRETS.write() {
-        insert_secret_variants(&mut guard, secret);
+        insert_secret_variants(&mut guard, trimmed);
     }
 }
 
@@ -201,19 +256,19 @@ pub fn register_rtmp_secret(rtmp_url: &str) {
     }
 }
 
-/// 注册 YouTube 可恢复上传会话 URI 及其 `upload_id` 令牌。
+/// 注册 YouTube 可恢复上传会话 URI 及其 `upload_id` 令牌（写入临时 FIFO 环缓冲，绝不挤出长期核心密钥）。
 pub fn register_youtube_session_uri(session_uri: &str) {
     let trimmed = session_uri.trim();
     if trimmed.is_empty() {
         return;
     }
 
-    if let Ok(mut guard) = GLOBAL_SECRETS.write() {
-        insert_secret_variants(&mut guard, trimmed);
+    if let Ok(mut guard) = EPHEMERAL_SECRETS.write() {
+        insert_ephemeral_variants(&mut guard, trimmed);
         if let Ok(parsed) = Url::parse(trimmed) {
             for (key, val) in parsed.query_pairs() {
                 if key.eq_ignore_ascii_case("upload_id") && !val.is_empty() {
-                    insert_secret_variants(&mut guard, &val);
+                    insert_ephemeral_variants(&mut guard, &val);
                 }
             }
         }
@@ -380,8 +435,11 @@ pub fn redact_with_secrets(input: &str, runtime_secrets: &[String]) -> String {
     out = GOOGLE_CLIENT_SECRET_REGEX
         .replace_all(&out, REDACTED)
         .into_owned();
-    out = JSON_SECRET_FIELD_REGEX
+    out = ESCAPED_JSON_SECRET_FIELD_REGEX
         .replace_all(&out, format!("${{1}}${{2}}${{3}}{REDACTED}${{5}}"))
+        .into_owned();
+    out = PLAIN_JSON_SECRET_FIELD_REGEX
+        .replace_all(&out, format!("${{1}}${{2}}${{3}}${{4}}{REDACTED}${{6}}"))
         .into_owned();
     out = QUERY_SECRET_PARAM_REGEX
         .replace_all(&out, format!("${{1}}={REDACTED}"))
@@ -390,13 +448,23 @@ pub fn redact_with_secrets(input: &str, runtime_secrets: &[String]) -> String {
     out
 }
 
-/// 使用全局运行时秘密注册表对字符串执行脱敏。
-#[must_use]
-pub fn redact_secrets(input: &str) -> String {
-    let snapshot: Vec<String> = GLOBAL_SECRETS
+/// 汇总永久核心密钥与临时环缓冲快照，按长度降序排列供精确脱敏使用。
+fn collect_all_runtime_secrets() -> Vec<String> {
+    let mut snapshot: Vec<String> = GLOBAL_SECRETS
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
+    if let Ok(ephemeral) = EPHEMERAL_SECRETS.read() {
+        snapshot.extend(ephemeral.iter().cloned());
+    }
+    snapshot.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    snapshot
+}
+
+/// 使用全局运行时秘密注册表（永久核心密钥 + 临时会话环缓冲）对字符串执行脱敏。
+#[must_use]
+pub fn redact_secrets(input: &str) -> String {
+    let snapshot = collect_all_runtime_secrets();
     redact_with_secrets(input, &snapshot)
 }
 
@@ -536,7 +604,7 @@ impl<W: Write> RedactingStreamState<W> {
         if let Some(custom) = &self.custom_secrets {
             custom.read().map(|g| g.clone()).unwrap_or_default()
         } else {
-            GLOBAL_SECRETS.read().map(|g| g.clone()).unwrap_or_default()
+            collect_all_runtime_secrets()
         }
     }
 

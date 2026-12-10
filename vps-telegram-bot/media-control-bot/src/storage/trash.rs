@@ -296,6 +296,15 @@ impl TrashStore {
                 warn!(path = ?path.file_name(), error = %e, "Skipping trash record with invalid ID");
                 continue;
             }
+            let expected_id = path.file_stem().and_then(|s| s.to_str());
+            if expected_id != Some(entry.id.as_str()) {
+                warn!(
+                    path = ?path.file_name(),
+                    record_id = %entry.id,
+                    "Skipping trash record with mismatched filename and ID"
+                );
+                continue;
+            }
             // 跳过对应 .media 尚未落位或已缺失的记录
             if !path_occupied(&dir.join(format!("{}.media", entry.id))) {
                 continue;
@@ -414,13 +423,9 @@ impl TrashStore {
                     continue;
                 }
                 Err(link_err) => {
-                    // 跨文件系统等不支持硬链接的场景：先原子写入隐藏临时文件，再无覆盖 hard_link 提交
-                    let tmp_path = candidate.with_file_name(format!(
-                        ".mcb_restore_tmp_{}_{}_{}",
-                        id,
-                        std::process::id(),
-                        attempt
-                    ));
+                    // 不支持硬链接的文件系统（如 exFAT/FUSE/部分网络盘）：
+                    // 直接以 create_new 独占创建目标文件并流式复制，保证绝不覆盖已有文件；
+                    // 失败或取消时立即删除半成品目标文件，原回收站文件保持完好。
                     let mut options = std::fs::OpenOptions::new();
                     options.write(true).create_new(true);
                     #[cfg(unix)]
@@ -428,12 +433,12 @@ impl TrashStore {
                         use std::os::unix::fs::OpenOptionsExt;
                         options.mode(0o600);
                     }
-                    let mut tmp_file = match options.open(&tmp_path) {
+                    let mut dst_file = match options.open(&candidate) {
                         Ok(f) => f,
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                         Err(e) => {
                             return Err(anyhow::anyhow!(
-                                "恢复文件创建临时文件失败 (hard_link: {link_err}; open: {e})"
+                                "恢复文件创建目标文件失败 (hard_link: {link_err}; open: {e})"
                             ));
                         }
                     };
@@ -449,38 +454,23 @@ impl TrashStore {
                             if bytes == 0 {
                                 break;
                             }
-                            tmp_file.write_all(&buffer[..bytes])?;
+                            dst_file.write_all(&buffer[..bytes])?;
                         }
-                        tmp_file.set_permissions(permissions)?;
-                        tmp_file.sync_all()?;
+                        let _ = dst_file.set_permissions(permissions);
+                        dst_file.sync_all()?;
                         Ok(())
                     })();
-                    drop(tmp_file);
+                    drop(dst_file);
                     if let Err(copy_err) = copy_res {
-                        let _ = std::fs::remove_file(&tmp_path);
+                        let _ = std::fs::remove_file(&candidate);
                         return Err(copy_err.context(format!("恢复文件复制失败 (hard_link: {link_err})")));
                     }
                     if *cancel_rx.borrow() {
-                        let _ = std::fs::remove_file(&tmp_path);
+                        let _ = std::fs::remove_file(&candidate);
                         return Err(AppError::Cancelled.into());
                     }
-                    match std::fs::hard_link(&tmp_path, &candidate) {
-                        Ok(()) => {
-                            let _ = std::fs::remove_file(&tmp_path);
-                            restored_target = Some(candidate);
-                            break;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            let _ = std::fs::remove_file(&tmp_path);
-                            continue;
-                        }
-                        Err(commit_err) => {
-                            let _ = std::fs::remove_file(&tmp_path);
-                            return Err(anyhow::anyhow!(
-                                "恢复文件原子提交失败 (hard_link: {link_err}; commit: {commit_err})"
-                            ));
-                        }
-                    }
+                    restored_target = Some(candidate);
+                    break;
                 }
             }
         }

@@ -138,6 +138,22 @@ impl PathGuard {
         let joined = canonical_parent.join(child);
         self.assert_inside(&joined)
     }
+
+    /// 安全拼接单层文件名并在解析符号链接前拒绝符号链接（专用于删除等不可跟随软链接的场景）。
+    pub fn safe_join_no_symlink(&self, parent: &Path, child: &str) -> Result<PathBuf> {
+        if child.is_empty() || child == "." || child == ".." || child.contains(['/', '\\', '\0']) {
+            return Err(AppError::path_traversal(parent.join(child)).into());
+        }
+        let mut comp_iter = Path::new(child).components();
+        match (comp_iter.next(), comp_iter.next()) {
+            (Some(Component::Normal(_)), None) => {}
+            _ => return Err(AppError::path_traversal(parent.join(child)).into()),
+        }
+
+        let canonical_parent = self.assert_inside(parent)?;
+        let joined = canonical_parent.join(child);
+        self.assert_regular_file_no_symlink(&joined)
+    }
 }
 
 /// 提取并验证路径末尾是合法的单一普通文件名组件。

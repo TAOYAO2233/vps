@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use teloxide::prelude::*;
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
+use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ParseMode};
 use tracing::{info, warn};
 
 use crate::config::Config;
@@ -15,6 +15,7 @@ use crate::core::state::{ActionType, SharedState};
 use crate::core::task_manager::TaskManager;
 use crate::core::PermissionGuard;
 use crate::ui::menu::MainMenu;
+use crate::ui::pagination::Paginator;
 use crate::utils::format::format_upload_list;
 use crate::utils::format::escape_html;
 use crate::storage::trash::TrashStore;
@@ -125,15 +126,41 @@ pub async fn cmd_stop(
     Ok(())
 }
 
-/// Display active work with buttons that cancel only the selected task.
-pub async fn cmd_tasks(bot: Bot, msg: Message, state: SharedState, config: Arc<Config>) -> ResponseResult<()> {
-    if PermissionGuard::new(config.admin_id).check_message(&msg).is_err() { return Ok(()); }
+/// `/tasks` 面板每页显示的 YouTube 上传任务数。
+const TASKS_PER_PAGE: usize = 8;
+
+/// 渲染并发送/刷新 `/tasks` 任务控制面板（支持分页查看并单独停止任意上传任务）。
+pub async fn render_tasks_panel(
+    bot: &Bot,
+    chat_id: ChatId,
+    edit_msg_id: Option<MessageId>,
+    state: &SharedState,
+    page: usize,
+) -> ResponseResult<()> {
     let mut rows = Vec::new();
-    let mut lines = vec!["📋 <b>当前任务</b>".to_string()];
+    let mut lines = Vec::new();
     {
         let mut s = state.write().await;
         s.cleanup_active_task();
         s.cleanup_youtube_pool();
+
+        let mut uploads: Vec<_> = s.youtube_pool.iter().collect();
+        uploads.sort_by_key(|(id, _)| *id);
+        let total_uploads = uploads.len();
+        let paginator = Paginator::new(total_uploads, TASKS_PER_PAGE, page);
+        let total_pages = paginator.total_pages();
+
+        if total_pages > 1 {
+            lines.push(format!(
+                "📋 <b>当前任务</b>（上传任务第 {}/{} 页，共 {} 个）",
+                paginator.current_page + 1,
+                total_pages,
+                total_uploads
+            ));
+        } else {
+            lines.push("📋 <b>当前任务</b>".to_string());
+        }
+
         if let Some(task) = &s.active_task {
             lines.push(format!("• 独占 #{}: {}", task.task_id, escape_html(&task.name)));
             rows.push(vec![InlineKeyboardButton::callback(
@@ -141,41 +168,101 @@ pub async fn cmd_tasks(bot: Bot, msg: Message, state: SharedState, config: Arc<C
                 format!("stop_excl_{}", task.task_id),
             )]);
         }
-        let mut uploads: Vec<_> = s.youtube_pool.iter().collect();
-        uploads.sort_by_key(|(id, _)| *id);
-        for (id, task) in uploads.into_iter().take(12) {
+
+        let range = paginator.range();
+        for (idx, (id, task)) in uploads[range.clone()].iter().enumerate() {
             let short_name: String = task.filename.chars().take(60).collect();
             let short_status: String = task.status.chars().take(60).collect();
             lines.push(format!(
-                "• {}: {} ({:.1}%)",
+                "{}. {}: {} ({:.1}%)",
+                range.start + idx + 1,
                 escape_html(&short_name),
                 escape_html(&short_status),
                 task.progress
             ));
             if id.len() <= 56 {
                 rows.push(vec![InlineKeyboardButton::callback(
-                    format!("停止 {}", task.filename.chars().take(24).collect::<String>()),
+                    format!(
+                        "停止 #{}: {}",
+                        range.start + idx + 1,
+                        task.filename.chars().take(20).collect::<String>()
+                    ),
                     format!("stop_yt_{id}"),
                 )]);
             }
         }
+
+        if total_pages > 1 {
+            let mut nav_row = Vec::new();
+            if paginator.has_prev() {
+                nav_row.push(InlineKeyboardButton::callback(
+                    "⬅️ 上一页",
+                    format!("tasks_page_{}", paginator.current_page - 1),
+                ));
+            }
+            if paginator.has_next() {
+                nav_row.push(InlineKeyboardButton::callback(
+                    "➡️ 下一页",
+                    format!("tasks_page_{}", paginator.current_page + 1),
+                ));
+            }
+            if !nav_row.is_empty() {
+                rows.push(nav_row);
+            }
+        }
     }
-    if lines.len() == 1 { lines.push("当前没有任务。".to_string()); }
-    let mut text = lines.join("\n");
-    if text.chars().count() > 3900 {
-        text = text.chars().take(3880).collect::<String>() + "\n…（任务列表已截断）";
+    if lines.len() == 1 {
+        lines.push("当前没有任务。".to_string());
     }
-    bot.send_message(msg.chat.id, text)
-        .parse_mode(ParseMode::Html)
-        .reply_markup(InlineKeyboardMarkup::new(rows))
-        .await?;
+    let text = lines.join("\n");
+    let keyboard = InlineKeyboardMarkup::new(rows);
+
+    if let Some(msg_id) = edit_msg_id {
+        if let Err(err) = bot
+            .edit_message_text(chat_id, msg_id, text)
+            .parse_mode(ParseMode::Html)
+            .reply_markup(keyboard)
+            .await
+        {
+            if !matches!(
+                err,
+                teloxide::RequestError::Api(teloxide::ApiError::MessageNotModified)
+            ) {
+                return Err(err);
+            }
+        }
+    } else {
+        bot.send_message(chat_id, text)
+            .parse_mode(ParseMode::Html)
+            .reply_markup(keyboard)
+            .await?;
+    }
     Ok(())
+}
+
+/// Display active work with buttons that cancel only the selected task.
+pub async fn cmd_tasks(bot: Bot, msg: Message, state: SharedState, config: Arc<Config>) -> ResponseResult<()> {
+    if PermissionGuard::new(config.admin_id).check_message(&msg).is_err() { return Ok(()); }
+    render_tasks_panel(&bot, msg.chat.id, None, &state, 0).await
 }
 
 /// Display recent process tasks and durable confirmed YouTube results.
 pub async fn cmd_history(bot: Bot, msg: Message, state: SharedState, config: Arc<Config>) -> ResponseResult<()> {
     if PermissionGuard::new(config.admin_id).check_message(&msg).is_err() { return Ok(()); }
-    let records: Vec<_> = { state.read().await.recent_tasks.iter().take(20).cloned().collect() };
+    let records: Vec<_> = {
+        state
+            .read()
+            .await
+            .recent_tasks
+            .iter()
+            .filter(|r| {
+                r.chat_id == Some(msg.chat.id.0)
+                    || (r.chat_id.is_none() && msg.chat.id.0 == config.admin_id)
+            })
+            .take(20)
+            .cloned()
+            .collect()
+    };
     let empty = records.is_empty();
     let mut lines = vec!["🕘 <b>最近任务（本次运行）</b>".to_string()];
     let mut length = lines[0].len();
@@ -450,6 +537,7 @@ pub async fn cmd_find(bot: Bot, msg: Message, state: SharedState, config: Arc<Co
     let _menu_guard = menu_lock.lock().await;
     let action = {
         let mut s = state.write().await;
+        s.load_latest_chat_menu_session(msg.chat.id.0, &config.base_dir);
         let action = s.current_snapshot.as_ref().map(|snap| snap.action.clone()).unwrap_or(ActionType::Browse);
         s.search_query = query.to_string();
         s.current_snapshot = None;
@@ -471,6 +559,7 @@ pub async fn cmd_clearfilter(bot: Bot, msg: Message, state: SharedState, config:
     let _menu_guard = menu_lock.lock().await;
     let action = {
         let mut s = state.write().await;
+        s.load_latest_chat_menu_session(msg.chat.id.0, &config.base_dir);
         let action = s.current_snapshot.as_ref().map(|snap| snap.action.clone()).unwrap_or(ActionType::Browse);
         s.search_query.clear();
         s.current_snapshot = None;
@@ -498,7 +587,7 @@ pub async fn cmd_uploads(
         return Ok(());
     }
 
-    let mut text = {
+    let text = {
         let mut s = state.write().await;
         s.cleanup_youtube_pool();
 
@@ -508,10 +597,6 @@ pub async fn cmd_uploads(
             format_upload_list(&s.youtube_pool)
         }
     };
-
-    if text.chars().count() > 3900 {
-        text = text.chars().take(3880).collect::<String>() + "\n…（列表过长已截断）";
-    }
 
     bot.send_message(msg.chat.id, text)
         .parse_mode(ParseMode::Html)

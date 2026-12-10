@@ -11,11 +11,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
@@ -127,7 +128,7 @@ impl From<&DirItem> for SnapshotEntry {
     }
 }
 
-/// 计算目录路径与排序条目列表的稳定 32 位摘要（用于检测目录增删改名导致的菜单索引漂移）。
+/// 计算目录路径与排序条目列表的稳定 32 位摘要（仅绑定名称、类型与顺序，避免增长中的录像导致其他文件按钮失效）。
 #[must_use]
 pub fn compute_listing_hash(dir: &Path, items: &[SnapshotEntry]) -> u32 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -136,7 +137,6 @@ pub fn compute_listing_hash(dir: &Path, items: &[SnapshotEntry]) -> u32 {
     for item in items {
         item.name.hash(&mut hasher);
         item.is_dir.hash(&mut hasher);
-        item.size.hash(&mut hasher);
     }
     let full = hasher.finish();
     ((full >> 32) as u32) ^ (full as u32)
@@ -364,6 +364,7 @@ impl UploadTask {
 /// Recently completed task, retained in memory for the administrator's history view.
 #[derive(Debug, Clone)]
 pub struct TaskRecord {
+    pub chat_id: Option<i64>,
     pub name: String,
     pub result: String,
     pub finished_at: String,
@@ -424,6 +425,10 @@ pub struct AppState {
     pub youtube_enqueue_task: Option<TaskInfo>,
     /// 进程停机开始后永久关闭任务入口。
     pub shutting_down: bool,
+    /// 与 `shutting_down` 同步的无锁原子标记，供底层上传循环在停机取消时保留远端可恢复会话
+    pub shutting_down_flag: Arc<AtomicBool>,
+    /// `/stop` 或优雅停机时递增的停止代际广播通道，供异步后台网络核实零竞态感知中断
+    pub stop_epoch_tx: watch::Sender<u64>,
 
     /// YouTube 上传池允许的最大任务总数（运行中 + 排队中）
     pub youtube_max_total_tasks: usize,
@@ -450,6 +455,14 @@ pub struct AppState {
     pub disk_monitor: Arc<DiskMonitor>,
 }
 
+/// 基于启动时间戳与进程 PID 生成初始任务序号基数，防止重启后旧停止按钮复用并误杀新任务。
+fn initial_task_seq() -> u64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    (millis << 16) ^ (u64::from(std::process::id()) & 0xFFFF)
+}
+
 impl AppState {
     /// 根据完整 [`Config`] 创建生产运行态初始状态。
     #[must_use]
@@ -462,7 +475,7 @@ impl AppState {
             active_task: None,
             stop_in_progress: false,
             cancel_flag: false,
-            next_task_seq: 0,
+            next_task_seq: initial_task_seq(),
             completed_exclusive_summaries: HashMap::new(),
             youtube_pool: HashMap::new(),
             recent_tasks: VecDeque::new(),
@@ -470,6 +483,8 @@ impl AppState {
             youtube_enqueue_lock: Arc::new(Mutex::new(())),
             youtube_enqueue_task: None,
             shutting_down: false,
+            shutting_down_flag: Arc::new(AtomicBool::new(false)),
+            stop_epoch_tx: watch::channel(0).0,
             youtube_max_total_tasks: config.youtube_max_total_tasks(),
             youtube_queue_store: Arc::new(YoutubeQueueStore::from_config(config)),
             selections: HashMap::new(),
@@ -493,7 +508,7 @@ impl AppState {
             active_task: None,
             stop_in_progress: false,
             cancel_flag: false,
-            next_task_seq: 0,
+            next_task_seq: initial_task_seq(),
             completed_exclusive_summaries: HashMap::new(),
             youtube_pool: HashMap::new(),
             recent_tasks: VecDeque::new(),
@@ -501,6 +516,8 @@ impl AppState {
             youtube_enqueue_lock: Arc::new(Mutex::new(())),
             youtube_enqueue_task: None,
             shutting_down: false,
+            shutting_down_flag: Arc::new(AtomicBool::new(false)),
+            stop_epoch_tx: watch::channel(0).0,
             youtube_max_total_tasks: youtube_max_concurrent.saturating_add(10),
             youtube_queue_store: Arc::new(YoutubeQueueStore::new_noop()),
             selections: HashMap::new(),
@@ -515,11 +532,20 @@ impl AppState {
     /// 分配下一个独占任务唯一 ID。
     pub fn alloc_task_id(&mut self) -> u64 {
         self.next_task_seq = self.next_task_seq.wrapping_add(1);
+        if self.next_task_seq == 0 {
+            self.next_task_seq = 1;
+        }
         self.next_task_seq
     }
 
+    #[allow(dead_code)]
     pub fn record_task(&mut self, name: String, result: &str) {
+        self.record_task_for_chat(None, name, result);
+    }
+
+    pub fn record_task_for_chat(&mut self, chat_id: Option<i64>, name: String, result: &str) {
         self.recent_tasks.push_front(TaskRecord {
+            chat_id,
             name,
             result: result.to_string(),
             finished_at: chrono::Local::now().format("%m-%d %H:%M").to_string(),
@@ -541,6 +567,33 @@ impl AppState {
                 last_used_at: Instant::now(),
             }
         };
+        self.current_dir = session.current_dir;
+        self.search_query = session.search_query;
+        self.selections = session.selections;
+        self.current_snapshot = session.current_snapshot;
+        self.pending_delete = session.pending_delete;
+    }
+
+    /// 仅加载指定聊天最近使用过的菜单会话（用于 `/find`、`/clearfilter` 等无关联消息 ID 的命令），
+    /// 若该聊天尚无会话则回退到 `base_dir` 初始空状态，绝不串用其他聊天的目录与操作模式。
+    pub fn load_latest_chat_menu_session(&mut self, chat_id: i64, base_dir: &Path) {
+        let session = self
+            .menu_sessions
+            .iter_mut()
+            .filter(|((cid, _), _)| *cid == chat_id)
+            .max_by_key(|(_, s)| s.last_used_at)
+            .map(|(_, s)| {
+                s.last_used_at = Instant::now();
+                s.clone()
+            })
+            .unwrap_or_else(|| MenuSession {
+                current_dir: base_dir.to_path_buf(),
+                search_query: String::new(),
+                selections: HashMap::new(),
+                current_snapshot: None,
+                pending_delete: None,
+                last_used_at: Instant::now(),
+            });
         self.current_dir = session.current_dir;
         self.search_query = session.search_query;
         self.selections = session.selections;

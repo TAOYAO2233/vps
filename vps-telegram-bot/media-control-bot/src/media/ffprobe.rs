@@ -394,22 +394,21 @@ pub fn check_concat_stream_compatibility(
     };
 
     let first_name = display_filename(first_path);
-    let Some(ref_v) = first_probe.video_streams.first() else {
+    if first_probe.video_streams.is_empty() {
         return Err(AppError::StreamIncompatible {
             reason: format!("分段 #1 ({first_name}) 不包含有效视频流"),
         });
-    };
-    let ref_a = first_probe.audio_streams.first();
+    }
 
     for (idx, (seg_path, probe)) in segments.iter().enumerate().skip(1) {
         let seg_no = idx + 1;
         let seg_name = display_filename(seg_path);
 
-        let Some(cur_v) = probe.video_streams.first() else {
+        if probe.video_streams.is_empty() {
             return Err(AppError::StreamIncompatible {
                 reason: format!("分段 #{seg_no} ({seg_name}) 不包含有效视频流"),
             });
-        };
+        }
 
         if probe.video_streams.len() != first_probe.video_streams.len()
             || probe.audio_streams.len() != first_probe.audio_streams.len()
@@ -425,68 +424,64 @@ pub fn check_concat_stream_compatibility(
             });
         }
 
-        if cur_v.codec_name != ref_v.codec_name {
-            return Err(AppError::StreamIncompatible {
-                reason: format!(
-                    "分段 #{seg_no} ({seg_name}) 视频编码为 {}，与分段 #1 ({first_name}) 的 {} 不一致",
-                    cur_v.codec_name, ref_v.codec_name
-                ),
-            });
-        }
-
-        if cur_v.width != ref_v.width || cur_v.height != ref_v.height {
-            return Err(AppError::StreamIncompatible {
-                reason: format!(
-                    "分段 #{seg_no} ({seg_name}) 分辨率为 {}x{}，与分段 #1 ({first_name}) 的 {}x{} 不一致",
-                    cur_v.width, cur_v.height, ref_v.width, ref_v.height
-                ),
-            });
-        }
-
-        if cur_v.pix_fmt != ref_v.pix_fmt {
-            return Err(AppError::StreamIncompatible {
-                reason: format!(
-                    "分段 #{seg_no} ({seg_name}) 像素格式为 {:?}，与分段 #1 ({first_name}) 的 {:?} 不一致",
-                    cur_v.pix_fmt, ref_v.pix_fmt
-                ),
-            });
-        }
-
-        let cur_a = probe.audio_streams.first();
-        match (ref_a, cur_a) {
-            (Some(_), None) => {
+        for (track_idx, (ref_v, cur_v)) in first_probe
+            .video_streams
+            .iter()
+            .zip(probe.video_streams.iter())
+            .enumerate()
+        {
+            let track_no = track_idx + 1;
+            if cur_v.codec_name != ref_v.codec_name {
                 return Err(AppError::StreamIncompatible {
                     reason: format!(
-                        "分段 #{seg_no} ({seg_name}) 缺少音频轨，而分段 #1 ({first_name}) 含有音频轨"
+                        "分段 #{seg_no} ({seg_name}) 视频轨 #{track_no} 编码为 {}，与分段 #1 ({first_name}) 的 {} 不一致",
+                        cur_v.codec_name, ref_v.codec_name
                     ),
                 });
             }
-            (None, Some(_)) => {
+
+            if cur_v.width != ref_v.width || cur_v.height != ref_v.height {
                 return Err(AppError::StreamIncompatible {
                     reason: format!(
-                        "分段 #{seg_no} ({seg_name}) 含有音频轨，而分段 #1 ({first_name}) 无音频轨"
+                        "分段 #{seg_no} ({seg_name}) 视频轨 #{track_no} 分辨率为 {}x{}，与分段 #1 ({first_name}) 的 {}x{} 不一致",
+                        cur_v.width, cur_v.height, ref_v.width, ref_v.height
                     ),
                 });
             }
-            (Some(ra), Some(ca)) => {
-                if ca.codec_name != ra.codec_name {
-                    return Err(AppError::StreamIncompatible {
-                        reason: format!(
-                            "分段 #{seg_no} ({seg_name}) 音频编码为 {}，与分段 #1 ({first_name}) 的 {} 不一致",
-                            ca.codec_name, ra.codec_name
-                        ),
-                    });
-                }
-                if ca.sample_rate != ra.sample_rate || ca.channels != ra.channels {
-                    return Err(AppError::StreamIncompatible {
-                        reason: format!(
-                            "分段 #{seg_no} ({seg_name}) 音频采样率/声道为 {:?}Hz/{:?}ch，与分段 #1 ({first_name}) 的 {:?}Hz/{:?}ch 不一致",
-                            ca.sample_rate, ca.channels, ra.sample_rate, ra.channels
-                        ),
-                    });
-                }
+
+            if cur_v.pix_fmt != ref_v.pix_fmt {
+                return Err(AppError::StreamIncompatible {
+                    reason: format!(
+                        "分段 #{seg_no} ({seg_name}) 视频轨 #{track_no} 像素格式为 {:?}，与分段 #1 ({first_name}) 的 {:?} 不一致",
+                        cur_v.pix_fmt, ref_v.pix_fmt
+                    ),
+                });
             }
-            (None, None) => {}
+        }
+
+        for (track_idx, (ra, ca)) in first_probe
+            .audio_streams
+            .iter()
+            .zip(probe.audio_streams.iter())
+            .enumerate()
+        {
+            let track_no = track_idx + 1;
+            if ca.codec_name != ra.codec_name {
+                return Err(AppError::StreamIncompatible {
+                    reason: format!(
+                        "分段 #{seg_no} ({seg_name}) 音频轨 #{track_no} 编码为 {}，与分段 #1 ({first_name}) 的 {} 不一致",
+                        ca.codec_name, ra.codec_name
+                    ),
+                });
+            }
+            if ca.sample_rate != ra.sample_rate || ca.channels != ra.channels {
+                return Err(AppError::StreamIncompatible {
+                    reason: format!(
+                        "分段 #{seg_no} ({seg_name}) 音频轨 #{track_no} 采样率/声道为 {:?}Hz/{:?}ch，与分段 #1 ({first_name}) 的 {:?}Hz/{:?}ch 不一致",
+                        ca.sample_rate, ca.channels, ra.sample_rate, ra.channels
+                    ),
+                });
+            }
         }
     }
 

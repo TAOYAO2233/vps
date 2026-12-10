@@ -2,7 +2,7 @@
 //!
 //! 作为全项目唯一的 RTMP FFmpeg 命令来源（消除与 `actions::stream` 的重复实现）：
 //! - 严格保留 `-re` 与 `-c copy -f flv`（**零重编码**）；
-//! - 显式映射首路视频轨（`-map 0:v:0`）与首路音频轨（`-map 0:a:0` 或 `-an`），避免字幕/附件流导致 FLV 封装报错；
+//! - 显式映射首路非封面视频轨（`-map 0:V:0`）与首路音频轨（`-map 0:a:0` 或 `-an`），避免内嵌封面/字幕/附件流导致 FLV 封装报错；
 //! - 配置 `-rw_timeout` 微秒级读写超时，防止远端黑洞连接永久挂死；
 //! - 绝不在任何日志或错误中打印原始 `rtmp_url`，统一通过 [`redact_rtmp_target`] 脱敏。
 
@@ -160,7 +160,7 @@ impl RtmpStreamer {
             OsString::from("-i"),
             input.as_os_str().to_os_string(),
             OsString::from("-map"),
-            OsString::from("0:v:0"),
+            OsString::from("0:V:0"),
         ];
 
         if probe.has_audio() {
@@ -259,7 +259,7 @@ mod tests {
 
         assert!(args.contains(&"-re".to_string()));
         assert!(args.windows(2).any(|w| w == ["-c", "copy"]));
-        assert!(args.windows(2).any(|w| w == ["-map", "0:v:0"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:V:0"]));
         assert!(args.windows(2).any(|w| w == ["-map", "0:a:0"]));
         assert!(args.windows(2).any(|w| w == ["-rw_timeout", "30000000"]));
         assert!(args.windows(2).any(|w| w == ["-f", "flv"]));

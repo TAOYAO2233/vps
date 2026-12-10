@@ -15,7 +15,7 @@ use tracing::debug;
 use yup_oauth2::authenticator::Authenticator;
 
 use crate::errors::AppError;
-use crate::utils::redact::{redact_secrets, register_secret};
+use crate::utils::redact::{redact_secrets, register_ephemeral_secret, register_secret};
 
 /// 等待取消通道真正变为 `true`；发送端释放时不误触发取消。
 async fn wait_for_cancel(cancel_watch: &mut watch::Receiver<bool>) {
@@ -178,6 +178,6 @@ pub async fn fetch_access_token_cancellable(
         })?
         .to_string();
 
-    register_secret(&raw);
+    register_ephemeral_secret(&raw);
     Ok(raw)
 }

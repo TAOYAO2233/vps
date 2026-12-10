@@ -66,7 +66,7 @@ pub async fn start_stream(
     let config_clone = Arc::clone(&config);
 
     task_manager
-        .start_exclusive("RTMP 推流", move |task_id, cancel_rx| {
+        .start_exclusive_in_chat(Some(msg.chat.id.0), "RTMP 推流", move |task_id, cancel_rx| {
             let bot = bot_clone.clone();
             let msg = msg_clone.clone();
             let path = file_path.clone();
@@ -90,6 +90,7 @@ async fn do_stream(
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut progress_msg_id = None;
+    let mut error_reported = false;
     let res = do_stream_inner(
         bot.clone(),
         msg.clone(),
@@ -99,10 +100,11 @@ async fn do_stream(
         task_id,
         cancel_rx,
         &mut progress_msg_id,
+        &mut error_reported,
     )
     .await;
     if let Err(ref e) = res {
-        if !is_cancelled_err(e) {
+        if !is_cancelled_err(e) && !error_reported {
             let err_html = format!(
                 "❌ <b>RTMP 推流任务失败</b>\n{}",
                 escape_html(&sanitize_user_error(e))
@@ -127,6 +129,7 @@ async fn do_stream_inner(
     task_id: u64,
     cancel_rx: watch::Receiver<bool>,
     progress_msg_id: &mut Option<teloxide::types::MessageId>,
+    error_reported: &mut bool,
 ) -> Result<()> {
     if *cancel_rx.borrow() {
         return Err(AppError::Cancelled.into());
@@ -196,6 +199,7 @@ async fn do_stream_inner(
                 ),
             )
             .await;
+            *error_reported = true;
             return Err(e);
         }
     };
@@ -242,6 +246,7 @@ async fn do_stream_inner(
                 ),
             )
             .await;
+            *error_reported = true;
             return Err(e);
         }
     };
@@ -400,6 +405,7 @@ async fn do_stream_inner(
         ),
     )
     .await;
+    *error_reported = true;
 
     Err(AppError::RtmpStreamFailed { exit_code: code }.into())
 }

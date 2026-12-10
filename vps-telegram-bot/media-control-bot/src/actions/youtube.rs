@@ -38,43 +38,107 @@ pub async fn verify_pending_upload(
     config: &Config,
     task_id: &str,
 ) -> Result<()> {
-    let enqueue_lock = Arc::clone(&state.read().await.youtube_enqueue_lock);
-    let _enqueue_guard = enqueue_lock.lock().await;
-    let store = {
+    // 在读取任何本地记录之前先订阅停止代际通道，彻底消除本地读取期间错过 /stop 或停机广播的窗口
+    let (enqueue_lock, mut stop_epoch_rx) = {
         let s = state.read().await;
-        if s.youtube_pool.contains_key(task_id) {
-            return Err(AppError::invalid_argument("该任务正在上传，请等待完成或先停止任务").into());
-        }
-        Arc::clone(&s.youtube_queue_store)
+        (Arc::clone(&s.youtube_enqueue_lock), s.stop_epoch_tx.subscribe())
     };
-    if let Some(record) = store
-        .results()
-        .load()
-        .await?
-        .into_iter()
-        .find(|e| e.task_id == task_id && e.chat_id == msg.chat.id.0)
-    {
-        complete_upload(bot, msg, state, &store, task_id, &record.filename, &record.video_id, false).await;
+    let mut existing_notification: Option<(Arc<YoutubeQueueStore>, String, bool)> = None;
+    let lookup = {
+        let _enqueue_guard = enqueue_lock.lock().await;
+        let (store, shutting_down_flag) = {
+            let s = state.read().await;
+            if s.shutting_down || s.stop_in_progress {
+                return Err(AppError::TaskStopping.into());
+            }
+            if s.youtube_pool.contains_key(task_id) {
+                return Err(AppError::invalid_argument("该任务正在上传，请等待完成或先停止任务").into());
+            }
+            (
+                Arc::clone(&s.youtube_queue_store),
+                Arc::clone(&s.shutting_down_flag),
+            )
+        };
+        if let Some(record) = store
+            .results()
+            .load()
+            .await?
+            .into_iter()
+            .find(|e| e.task_id == task_id && e.chat_id == msg.chat.id.0)
+        {
+            let (text, durable) = persist_completed_upload(
+                state,
+                &store,
+                task_id,
+                &record.filename,
+                msg.chat.id.0,
+                &record.video_id,
+            )
+            .await;
+            existing_notification = Some((store, text, durable));
+            None
+        } else {
+            let entry = store
+                .load_recoverable_entries()
+                .await?
+                .into_iter()
+                .find(|entry| {
+                    entry.task_id == task_id
+                        && entry.unconfirmed_full_upload
+                        && (entry.chat_id == msg.chat.id.0
+                            || (entry.chat_id == 0 && msg.chat.id.0 == config.admin_id))
+                })
+                .ok_or_else(|| AppError::invalid_argument("待核实任务已不存在或不属于当前聊天"))?;
+            let session_uri = entry
+                .session_uri
+                .clone()
+                .ok_or_else(|| AppError::invalid_argument("任务没有可核实的会话地址"))?;
+            Some((store, shutting_down_flag, entry, session_uri))
+        }
+    };
+
+    if let Some((store, text, durable)) = existing_notification {
+        let results = store.results();
+        let tracking = if durable { Some((&results, task_id)) } else { None };
+        super::youtube_notify::send_result_only(bot, msg.chat.id, &text, tracking).await;
         return Ok(());
     }
-    let entry = store
-        .load_recoverable_entries()
-        .await?
-        .into_iter()
-        .find(|entry| {
-            entry.task_id == task_id
-                && entry.unconfirmed_full_upload
-                && (entry.chat_id == msg.chat.id.0
-                    || (entry.chat_id == 0 && msg.chat.id.0 == config.admin_id))
-        })
-        .ok_or_else(|| AppError::invalid_argument("待核实任务已不存在或不属于当前聊天"))?;
-    let session_uri = entry.session_uri.as_deref()
-        .ok_or_else(|| AppError::invalid_argument("任务没有可核实的会话地址"))?;
+
+    let Some((store, shutting_down_flag, entry, session_uri)) = lookup else {
+        return Ok(());
+    };
+
+    // 释放全局 youtube_enqueue_lock 后再执行网络核实，且零竞态感知 /stop 与停机中断
     let uploader = YoutubeUploader::new(config.token_file.clone(), config.youtube_chunk_bytes());
-    let result = uploader.verify_session(session_uri, entry.file_size).await;
+    let result = uploader
+        .verify_session_with_shutdown(&session_uri, entry.file_size, &shutting_down_flag, &mut stop_epoch_rx)
+        .await;
     let text = match result {
         Ok(Some(video_id)) => {
-            complete_upload(bot, msg, state, &store, task_id, &entry.filename, &video_id, false).await;
+            let notify_payload = {
+                let _enqueue_guard = enqueue_lock.lock().await;
+                if !state.read().await.youtube_pool.contains_key(task_id) {
+                    Some(
+                        persist_completed_upload(
+                            state,
+                            &store,
+                            task_id,
+                            &entry.filename,
+                            msg.chat.id.0,
+                            &video_id,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            };
+            // 释放全局锁后再发送 Telegram 通知，避免通知重试期间阻塞其他入队操作
+            if let Some((text, durable)) = notify_payload {
+                let results = store.results();
+                let tracking = if durable { Some((&results, task_id)) } else { None };
+                super::youtube_notify::send_result_only(bot, msg.chat.id, &text, tracking).await;
+            }
             return Ok(());
         }
         Ok(None) => format!("⏳ <b>服务端仍未确认完成</b>\n{}\n已保留会话记录；没有重新上传。",
@@ -82,7 +146,7 @@ pub async fn verify_pending_upload(
         Err(e) => format!("⚠️ <b>暂时无法核实</b>\n{}\n{}\n已保留会话记录。",
             escape_html(&entry.filename), escape_html(&sanitize_user_error(&e))),
     };
-    bot.send_message(msg.chat.id, text).parse_mode(ParseMode::Html).await?;
+    let _ = super::send_html_bounded(bot, msg.chat.id, text).await;
     Ok(())
 }
 
@@ -163,7 +227,8 @@ pub async fn resume_pending_upload(
     let state_clone = Arc::clone(&state);
     let store_clone = Arc::clone(&store);
     let preserve = entry.unconfirmed_full_upload;
-    tm.start_youtube_upload(
+    tm.start_youtube_upload_in_chat(
+        Some(msg.chat.id.0),
         task_id_owned.clone(), filename.clone(), path.clone(),
         move |cancel_rx| async move {
             do_upload(
@@ -304,17 +369,45 @@ async fn enqueue_youtube_uploads(
         let progress_msg = match progress_result {
             Some(Ok(msg)) => msg,
             Some(Err(e)) => {
-                let _ = queue_store.remove(&task_id).await;
+                let preserve_for_shutdown =
+                    state.read().await.shutting_down && queue_store.is_enabled();
+                if !preserve_for_shutdown {
+                    let _ = queue_store.remove(&task_id).await;
+                }
                 partial_err = Some(e.into());
                 break;
             }
             None => {
-                partial_err = Some(queue_store.remove(&task_id).await.err().unwrap_or_else(|| AppError::Cancelled.into()));
+                let preserve_for_shutdown =
+                    state.read().await.shutting_down && queue_store.is_enabled();
+                if preserve_for_shutdown {
+                    partial_err = Some(AppError::Cancelled.into());
+                } else {
+                    partial_err = Some(
+                        queue_store
+                            .remove(&task_id)
+                            .await
+                            .err()
+                            .unwrap_or_else(|| AppError::Cancelled.into()),
+                    );
+                }
                 break;
             }
         };
         if *cancel_rx.borrow() {
-            partial_err = Some(queue_store.remove(&task_id).await.err().unwrap_or_else(|| AppError::Cancelled.into()));
+            let preserve_for_shutdown =
+                state.read().await.shutting_down && queue_store.is_enabled();
+            if preserve_for_shutdown {
+                partial_err = Some(AppError::Cancelled.into());
+            } else {
+                partial_err = Some(
+                    queue_store
+                        .remove(&task_id)
+                        .await
+                        .err()
+                        .unwrap_or_else(|| AppError::Cancelled.into()),
+                );
+            }
             break;
         }
 
@@ -328,7 +421,7 @@ async fn enqueue_youtube_uploads(
         let tid_clone = task_id.clone();
 
         if let Err(e) = task_manager
-            .start_youtube_upload(task_id.clone(), filename, file_path.clone(), move |cancel_rx| {
+            .start_youtube_upload_in_chat(Some(msg.chat.id.0), task_id.clone(), filename, file_path.clone(), move |cancel_rx| {
                 async move {
                     do_upload(
                         bot_clone,
@@ -351,7 +444,11 @@ async fn enqueue_youtube_uploads(
             })
             .await
         {
-            let _ = queue_store.remove(&task_id).await;
+            let preserve_for_shutdown =
+                state.read().await.shutting_down && queue_store.is_enabled();
+            if !preserve_for_shutdown {
+                let _ = queue_store.remove(&task_id).await;
+            }
             partial_err = Some(e);
             break;
         }
@@ -506,7 +603,8 @@ pub async fn recover_pending_uploads(
         let tid_clone = entry.task_id.clone();
 
         match task_manager
-            .start_youtube_upload(
+            .start_youtube_upload_in_chat(
+                Some(target_chat.0),
                 entry.task_id.clone(),
                 entry.filename,
                 valid_path.clone(),
@@ -690,6 +788,11 @@ async fn do_upload(
         });
 
         let uploader = YoutubeUploader::new(config.token_file.clone(), config.youtube_chunk_bytes());
+        let preserve_session_flag = if recovery_mode == YoutubeRecoveryMode::Resume && queue_store.is_enabled() {
+            Some(Arc::clone(&state.read().await.shutting_down_flag))
+        } else {
+            None
+        };
         let store_final = Arc::clone(&queue_store);
         let tid_final = task_id.clone();
         let result = uploader
@@ -700,6 +803,7 @@ async fn do_upload(
                 Some(expected_identity),
                 recovery_mode,
                 preserve_on_error,
+                preserve_session_flag,
                 cancel_rx.clone(),
                 move |prog| {
                     let _ = progress_tx.try_send(prog);
@@ -774,9 +878,13 @@ async fn finalize_upload_error(
         Some(AppError::YoutubeUploadCancelled { .. } | AppError::Cancelled));
     let unconfirmed = matches!(e.downcast_ref::<AppError>(),
         Some(AppError::YoutubeUploadStateUnconfirmed { .. }));
+    let is_shutting_down = state.read().await.shutting_down;
+    let preserve_for_shutdown = cancelled && is_shutting_down && queue_store.is_enabled();
     let keep_session = unconfirmed || preserve_on_error;
     let cleanup = if keep_session {
         queue_store.mark_state_unconfirmed(&task_id, None).await
+    } else if preserve_for_shutdown {
+        Ok(())
     } else {
         queue_store.remove(&task_id).await
     };
@@ -791,6 +899,8 @@ async fn finalize_upload_error(
     }
     let (status, heading) = if unconfirmed && was_cancelled {
         ("已停止等待，结果待核实", "🛑 <b>已停止等待，结果待核实（请勿直接重传）</b>")
+    } else if preserve_for_shutdown {
+        ("已暂停（待重启恢复）", "⏸️ <b>服务正在停机/重启，已保留 YouTube 上传队列</b>")
     } else if cancelled {
         ("已取消", "🛑 <b>YouTube 上传已取消</b>")
     } else if unconfirmed {
@@ -812,15 +922,18 @@ async fn finalize_upload_error(
     Err(e)
 }
 
-/// Save the known video before clearing recovery state or contacting Telegram.
-#[allow(clippy::too_many_arguments)]
-async fn complete_upload(
-    bot: &Bot, progress_msg: &Message, state: &SharedState, queue: &YoutubeQueueStore,
-    task_id: &str, filename: &str, video_id: &str, edit_card: bool,
-) {
+/// 仅在本地完成结果落盘、恢复队列清理与内存状态更新，返回待发送通知文案与是否已持久化标志。
+async fn persist_completed_upload(
+    state: &SharedState,
+    queue: &YoutubeQueueStore,
+    task_id: &str,
+    filename: &str,
+    chat_id: i64,
+    video_id: &str,
+) -> (String, bool) {
     use crate::youtube::results::UploadResultRecord;
     let results = queue.results();
-    let record = UploadResultRecord::confirmed(task_id, filename, progress_msg.chat.id.0, video_id);
+    let record = UploadResultRecord::confirmed(task_id, filename, chat_id, video_id);
     let saved = results.save_confirmed(record.clone()).await;
     let (record, durable) = match saved {
         Ok(saved) => (saved, true),
@@ -848,6 +961,25 @@ async fn complete_upload(
             text.push_str("当前未启用会话持久化，请勿依赖重启后查询。");
         }
     }
+    (text, durable)
+}
+
+/// Save the known video before clearing recovery state or contacting Telegram.
+#[allow(clippy::too_many_arguments)]
+async fn complete_upload(
+    bot: &Bot, progress_msg: &Message, state: &SharedState, queue: &YoutubeQueueStore,
+    task_id: &str, filename: &str, video_id: &str, edit_card: bool,
+) {
+    let (text, durable) = persist_completed_upload(
+        state,
+        queue,
+        task_id,
+        filename,
+        progress_msg.chat.id.0,
+        video_id,
+    )
+    .await;
+    let results = queue.results();
     let tracking = if durable { Some((&results, task_id)) } else { None };
     if edit_card {
         super::youtube_notify::notify_result(bot, progress_msg, &text, tracking).await;
@@ -943,7 +1075,7 @@ mod tests {
         let (bot, texts, server) = telegram_mock();
         let original = AppError::YoutubeUploadStateUnconfirmed { filename: "video.mp4".to_string() };
         let error = finalize_upload_error(&bot, &progress_message(), &state, &queue,
-            "task", "video.mp4", false, original.into()).await.unwrap_err();
+            "task", "video.mp4", false, false, original.into()).await.unwrap_err();
         server.abort();
         assert!(matches!(error.downcast_ref::<AppError>(), Some(AppError::YoutubeUploadStateUnconfirmed { .. })));
         let texts = texts.lock().unwrap();
@@ -967,14 +1099,15 @@ mod tests {
         std::fs::create_dir(dir.path().join("queue.json.results.json")).unwrap();
         let state = crate::core::state::AppState::new(dir.path().to_path_buf(), 1).into_shared();
         let (bot, texts, server) = telegram_mock();
-        complete_upload(&bot, &progress_message(), &state, &queue, "task", "video.mp4", "video123").await;
+        complete_upload(&bot, &progress_message(), &state, &queue, "task", "video.mp4", "video123", false).await;
         server.abort();
         let retained = queue.load_recoverable_entries().await.unwrap();
         assert_eq!(retained.len(), 1);
         assert!(retained[0].unconfirmed_full_upload);
         let texts = texts.lock().unwrap();
-        assert!(texts[1].contains("上传成功"));
-        assert!(texts[1].contains("结果保存失败"));
-        assert!(texts[1].contains("video123"));
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("上传成功"));
+        assert!(texts[0].contains("结果保存失败"));
+        assert!(texts[0].contains("video123"));
     }
 }

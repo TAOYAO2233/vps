@@ -110,7 +110,13 @@ impl TaskManager {
 
     /// Close task admission for the rest of the process lifetime.
     pub async fn close_admission(&self) {
-        self.state.write().await.shutting_down = true;
+        let mut state = self.state.write().await;
+        state.shutting_down = true;
+        state
+            .shutting_down_flag
+            .store(true, std::sync::atomic::Ordering::Release);
+        let next_epoch = state.stop_epoch_tx.borrow().wrapping_add(1);
+        let _ = state.stop_epoch_tx.send(next_epoch);
     }
 
     /// Register the batch before yielding the Telegram callback worker.
@@ -169,15 +175,24 @@ impl TaskManager {
         false
     }
 
-    /// 尝试启动一个独占任务。
-    ///
-    /// 独占任务规则：
-    /// - 若正在等待旧任务停止退出（`stop_in_progress`），拒绝启动新任务；
-    /// - 同一时间只允许一个独占任务运行；
-    /// - 若有 YouTube 上传任务正在运行或排队，也不允许启动独占任务（避免文件读写冲突）；
-    /// - 每个独占任务均分配独立的 `(task_id, cancel_rx)`，并通过双层 `tokio::spawn` 监护：
-    ///   只有内部任务完成全部子进程回收与临时目录清理后，才会释放独占状态槽位。
+    /// 尝试启动一个独占任务（无关联聊天 ID，默认用于单元测试）。
+    #[allow(dead_code)]
     pub async fn start_exclusive<F, Fut>(&self, task_name: &str, task_factory: F) -> Result<()>
+    where
+        F: FnOnce(u64, tokio::sync::watch::Receiver<bool>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.start_exclusive_in_chat(None, task_name, task_factory)
+            .await
+    }
+
+    /// 尝试启动一个绑定来源 `chat_id` 的独占任务，防止 `/history` 跨聊天泄露任务记录。
+    pub async fn start_exclusive_in_chat<F, Fut>(
+        &self,
+        chat_id: Option<i64>,
+        task_name: &str,
+        task_factory: F,
+    ) -> Result<()>
     where
         F: FnOnce(u64, tokio::sync::watch::Receiver<bool>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
@@ -244,7 +259,7 @@ impl TaskManager {
 
             // 仅在内部逻辑、子进程回收、网络中断及临时目录 Drop 清理全部结束后，才归档摘要并释放互斥锁
             let mut state = state_clone.write().await;
-            state.record_task(task_name_owned, result_label);
+            state.record_task_for_chat(chat_id, task_name_owned, result_label);
             state.finish_exclusive_task(task_id);
         });
 
@@ -289,9 +304,27 @@ impl TaskManager {
         Ok(())
     }
 
-    /// 启动一个 YouTube 上传任务（原子校验停止状态、独占互斥与队列上限后加入上传池）。
+    /// 启动一个 YouTube 上传任务（无关联聊天 ID，默认用于单元测试）。
+    #[allow(dead_code)]
     pub async fn start_youtube_upload<F, Fut>(
         &self,
+        task_id: String,
+        filename: String,
+        path: PathBuf,
+        task_factory: F,
+    ) -> Result<tokio::sync::watch::Receiver<bool>>
+    where
+        F: FnOnce(tokio::sync::watch::Receiver<bool>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.start_youtube_upload_in_chat(None, task_id, filename, path, task_factory)
+            .await
+    }
+
+    /// 启动一个绑定来源 `chat_id` 的 YouTube 上传任务（原子校验停止状态、独占互斥与队列上限后加入上传池）。
+    pub async fn start_youtube_upload_in_chat<F, Fut>(
+        &self,
+        chat_id: Option<i64>,
         task_id: String,
         filename: String,
         path: PathBuf,
@@ -381,7 +414,7 @@ impl TaskManager {
                 Some(id) => format!("YouTube: {filename_log} | https://youtu.be/{id}"),
                 None => format!("YouTube: {filename_log}"),
             };
-            state.record_task(history_name, result_label);
+            state.record_task_for_chat(chat_id, history_name, result_label);
             state.youtube_pool.remove(&task_id_clone);
         });
 
@@ -395,6 +428,8 @@ impl TaskManager {
     /// 第一阶段：原子检查并向当前活跃任务发送取消信号（幂等保护连续 `/stop`）。
     pub async fn initiate_stop(&self) -> StopInitiation {
         let mut state = self.state.write().await;
+        let next_epoch = state.stop_epoch_tx.borrow().wrapping_add(1);
+        let _ = state.stop_epoch_tx.send(next_epoch);
         state.cleanup_active_task();
         state.cleanup_youtube_pool();
 

@@ -10,6 +10,8 @@
 use std::future::Future;
 use std::io::SeekFrom;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -157,6 +159,8 @@ pub struct ResumableUploadOptions {
     pub base_backoff: Duration,
     /// 可选的入队/恢复时捕获的源文件身份快照，防止排队期间文件被替换
     pub expected_identity: Option<SourceFileIdentity>,
+    /// 当该原子标记为 `true`（如服务优雅停机且启用 `resume`）时，取消上传不再向远端发送 `DELETE` 销毁会话
+    pub preserve_session_on_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for ResumableUploadOptions {
@@ -168,6 +172,7 @@ impl Default for ResumableUploadOptions {
             recovery_mode: YoutubeRecoveryMode::None,
             base_backoff: Duration::from_secs(2),
             expected_identity: None,
+            preserve_session_on_cancel: None,
         }
     }
 }
@@ -218,34 +223,67 @@ impl YoutubeUploader {
     }
 
     /// Query an existing upload session without sending video data or creating a new session.
+    #[allow(dead_code)]
     pub async fn verify_session(&self, session_uri: &str, total_bytes: u64) -> Result<Option<String>> {
+        let never_shutdown = AtomicBool::new(false);
+        let (_tx, mut rx) = tokio::sync::watch::channel(0u64);
+        self.verify_session_with_shutdown(session_uri, total_bytes, &never_shutdown, &mut rx)
+            .await
+    }
+
+    /// 带停机与 `/stop` 零竞态中断感知及总超时保护（60 秒）的既有会话核实。
+    pub async fn verify_session_with_shutdown(
+        &self,
+        session_uri: &str,
+        total_bytes: u64,
+        shutting_down: &AtomicBool,
+        stop_epoch_rx: &mut tokio::sync::watch::Receiver<u64>,
+    ) -> Result<Option<String>> {
+        if shutting_down.load(Ordering::Acquire) {
+            return Err(AppError::TaskStopping.into());
+        }
+        if stop_epoch_rx.has_changed().unwrap_or(false) {
+            return Err(AppError::Cancelled.into());
+        }
         register_youtube_session_uri(session_uri);
         validate_session_uri(session_uri, YOUTUBE_RESUMABLE_INIT_URL)?;
-        let auth = load_authenticator(&self.token_file).await?;
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_only()
-            .enable_http1()
-            .build();
-        let client = Client::builder()
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build::<_, Body>(https);
-        let mut token = fetch_access_token(&auth, false).await?;
-        for attempt in 0..2 {
-            match query_session_status(&client, session_uri, &token, total_bytes).await {
-                SessionQueryOutcome::Completed(video_id) => return Ok(Some(video_id)),
-                SessionQueryOutcome::Incomplete(_) => return Ok(None),
-                SessionQueryOutcome::Unauthorized if attempt == 0 => {
-                    token = fetch_access_token(&auth, true).await?;
+
+        let fut = async {
+            let auth = load_authenticator(&self.token_file).await?;
+            let https = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_webpki_roots()
+                .https_only()
+                .enable_http1()
+                .build();
+            let client = Client::builder()
+                .pool_idle_timeout(Duration::from_secs(60))
+                .build::<_, Body>(https);
+            let mut token = fetch_access_token(&auth, false).await?;
+            for attempt in 0..2 {
+                match query_session_status(&client, session_uri, &token, total_bytes).await {
+                    SessionQueryOutcome::Completed(video_id) => return Ok(Some(video_id)),
+                    SessionQueryOutcome::Incomplete(_) => return Ok(None),
+                    SessionQueryOutcome::Unauthorized if attempt == 0 => {
+                        token = fetch_access_token(&auth, true).await?;
+                    }
+                    SessionQueryOutcome::Unauthorized => anyhow::bail!("YouTube OAuth authorization failed"),
+                    SessionQueryOutcome::Expired => anyhow::bail!("YouTube upload session expired; verify in YouTube Studio"),
+                    SessionQueryOutcome::Transient { reason, .. }
+                    | SessionQueryOutcome::FinalResponseUnconfirmed(reason)
+                    | SessionQueryOutcome::Permanent(reason) => anyhow::bail!("{}", redact_secrets(&reason)),
                 }
-                SessionQueryOutcome::Unauthorized => anyhow::bail!("YouTube OAuth authorization failed"),
-                SessionQueryOutcome::Expired => anyhow::bail!("YouTube upload session expired; verify in YouTube Studio"),
-                SessionQueryOutcome::Transient { reason, .. }
-                | SessionQueryOutcome::FinalResponseUnconfirmed(reason)
-                | SessionQueryOutcome::Permanent(reason) => anyhow::bail!("{}", redact_secrets(&reason)),
+            }
+            anyhow::bail!("YouTube upload session could not be verified")
+        };
+
+        tokio::select! {
+            res = tokio::time::timeout(Duration::from_secs(60), fut) => {
+                res.map_err(|_| anyhow::anyhow!("核实 YouTube 会话超时（超过 60 秒）"))?
+            }
+            _ = stop_epoch_rx.changed() => {
+                Err(AppError::Cancelled.into())
             }
         }
-        anyhow::bail!("YouTube upload session could not be verified")
     }
 
     /// 执行私享视频可恢复上传，返回服务端确认的 `video_id`。
@@ -258,6 +296,7 @@ impl YoutubeUploader {
         expected_identity: Option<SourceFileIdentity>,
         recovery_mode: YoutubeRecoveryMode,
         existing_completion_uncertain: bool,
+        preserve_session_on_cancel: Option<Arc<AtomicBool>>,
         mut cancel_rx: tokio::sync::watch::Receiver<bool>,
         progress_callback: ProgFn,
         session_callback: SessFn,
@@ -289,6 +328,7 @@ impl YoutubeUploader {
             recovery_mode,
             base_backoff: Duration::from_secs(2),
             expected_identity,
+            preserve_session_on_cancel,
         };
 
         execute_resumable_upload_with_final_hook(
@@ -628,6 +668,7 @@ where
         total_bytes,
     });
 
+    let loop_res: Result<String> = async {
     loop {
         if *cancel_rx.borrow_and_update() {
             if completion_uncertain || confirmed_offset >= total_bytes {
@@ -635,9 +676,6 @@ where
                     filename: filename.clone(),
                 }
                 .into());
-            }
-            if let Some(ref uri) = session_uri_opt {
-                best_effort_delete_session(client, uri, &access_token).await;
             }
             return Err(AppError::YoutubeUploadCancelled {
                 filename: filename.clone(),
@@ -730,7 +768,6 @@ where
                     if completion_uncertain || confirmed_offset >= total_bytes {
                         return Err(AppError::YoutubeUploadStateUnconfirmed { filename: filename.clone() }.into());
                     }
-                    best_effort_delete_session(client, &session_uri, &access_token).await;
                     return Err(AppError::YoutubeUploadCancelled { filename: filename.clone() }.into());
                 }
             };
@@ -1055,6 +1092,26 @@ where
             }
         }
     }
+    }
+    .await;
+
+    if let Err(ref e) = loop_res {
+        let is_cancelled = matches!(
+            e.downcast_ref::<AppError>(),
+            Some(AppError::YoutubeUploadCancelled { .. } | AppError::Cancelled)
+        );
+        let preserve_remote = opts
+            .preserve_session_on_cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        if is_cancelled && !completion_uncertain && confirmed_offset < total_bytes && !preserve_remote {
+            if let Some(ref uri) = session_uri_opt {
+                best_effort_delete_session(client, uri, &access_token).await;
+            }
+        }
+    }
+
+    loop_res
 }
 
 fn preserve_completion_error(error: anyhow::Error, uncertain: bool, filename: &str) -> anyhow::Error {
@@ -1848,6 +1905,7 @@ mod tests {
             recovery_mode: YoutubeRecoveryMode::None,
             base_backoff: Duration::from_millis(10),
             expected_identity: None,
+            preserve_session_on_cancel: None,
         };
 
         let outcome = execute_resumable_upload(

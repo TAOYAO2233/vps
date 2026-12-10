@@ -201,6 +201,55 @@ pub fn evaluate_merge_strict(
     (is_success, details)
 }
 
+/// 核对合并输出的音视频轨数量与各轨编码是否与输入参考分段一致，防止多轨文件静默丢轨或副轨异常。
+pub fn verify_output_streams_match_reference(
+    expected: &MediaProbeInfo,
+    output: &MediaProbeInfo,
+) -> std::result::Result<(), String> {
+    if output.video_streams.len() != expected.video_streams.len()
+        || output.audio_streams.len() != expected.audio_streams.len()
+    {
+        return Err(format!(
+            "输出音视频轨数量（{}V/{}A）与输入期望（{}V/{}A）不一致",
+            output.video_streams.len(),
+            output.audio_streams.len(),
+            expected.video_streams.len(),
+            expected.audio_streams.len()
+        ));
+    }
+    for (idx, (exp_v, out_v)) in expected
+        .video_streams
+        .iter()
+        .zip(output.video_streams.iter())
+        .enumerate()
+    {
+        if out_v.codec_name != exp_v.codec_name {
+            return Err(format!(
+                "输出视频轨 #{} 编码为 {}，与输入期望 {} 不一致",
+                idx + 1,
+                out_v.codec_name,
+                exp_v.codec_name
+            ));
+        }
+    }
+    for (idx, (exp_a, out_a)) in expected
+        .audio_streams
+        .iter()
+        .zip(output.audio_streams.iter())
+        .enumerate()
+    {
+        if out_a.codec_name != exp_a.codec_name {
+            return Err(format!(
+                "输出音频轨 #{} 编码为 {}，与输入期望 {} 不一致",
+                idx + 1,
+                out_a.codec_name,
+                exp_a.codec_name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 对合并临时产物执行文件大小读取与带超时、响应取消信号的 `ffprobe` 校验。
 #[allow(clippy::too_many_arguments)]
 pub async fn validate_merged_output(
@@ -210,6 +259,7 @@ pub async fn validate_merged_output(
     all_input_durations_known: bool,
     input_total_size: u64,
     input_has_audio: bool,
+    expected_reference_probe: Option<&MediaProbeInfo>,
     total_trimmed_seconds: u64,
     max_loss_seconds: u64,
     min_duration_ratio: f64,
@@ -238,7 +288,7 @@ pub async fn validate_merged_output(
         None
     };
 
-    Ok(evaluate_merge_strict(
+    let (mut ok, mut details) = evaluate_merge_strict(
         exit_code,
         input_total_duration,
         all_input_durations_known,
@@ -250,7 +300,19 @@ pub async fn validate_merged_output(
         max_loss_seconds,
         min_duration_ratio,
         min_size_ratio,
-    ))
+    );
+
+    if ok {
+        if let (Some(expected), Some(actual)) = (expected_reference_probe, probe_opt.as_ref()) {
+            if let Err(reason) = verify_output_streams_match_reference(expected, actual) {
+                ok = false;
+                details.duration_ok = false;
+                details.failure_reason = Some(reason);
+            }
+        }
+    }
+
+    Ok((ok, details))
 }
 
 /// 将合并校验指标格式化为 Telegram HTML 块。
@@ -368,6 +430,104 @@ pub fn format_merge_candidate_trim_prompt(
     )
 }
 
+/// 合并失败报告的 Telegram 可见文本总字符安全上限（远低于 4096 限制，避免 `MESSAGE_TOO_LONG`）。
+const MAX_FAILURE_REPORT_TEXT_CHARS: usize = 3800;
+
+/// 合并失败报告中「原因 + 各阶段记录」的最大字符预算。
+const MAX_FAILURE_REASON_CHARS: usize = 1200;
+
+/// 合并失败报告中 `stderr` 摘要的最大字符预算（实际还会受总长度剩余预算约束）。
+const MAX_FAILURE_STDERR_CHARS: usize = 1800;
+
+/// 当失败原因包含过多阶段明细时，保留首行核心原因与末尾最新阶段记录，折叠中间内容。
+fn truncate_reason_text(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() >= 2 {
+        const MID_OMITTED: &str = "…（中间阶段记录已省略）";
+        let first = lines[0];
+        let first_chars = first.chars().count();
+        let omitted_chars = MID_OMITTED.chars().count();
+
+        // 若首行 + 省略提示本身已接近或超出预算，直接按首行截断
+        if first_chars + 1 + omitted_chars >= max_chars {
+            let keep = max_chars.saturating_sub(1);
+            let head: String = trimmed.chars().take(keep).collect();
+            return format!("{head}…");
+        }
+
+        let tail_budget = max_chars - first_chars - 1 - omitted_chars;
+        let mut kept_tail: Vec<&str> = Vec::new();
+        let mut used = 0usize;
+        for line in lines[1..].iter().rev() {
+            let line_chars = line.chars().count();
+            // 每条尾部行前都需要一个换行符（首条与 MID_OMITTED 之间也需要换行）
+            if used + 1 + line_chars <= tail_budget {
+                kept_tail.push(line);
+                used += 1 + line_chars;
+            } else {
+                break;
+            }
+        }
+
+        if kept_tail.is_empty() {
+            return format!("{first}\n{MID_OMITTED}");
+        }
+        kept_tail.reverse();
+        return format!("{first}\n{MID_OMITTED}\n{}", kept_tail.join("\n"));
+    }
+
+    let keep = max_chars.saturating_sub(1);
+    let head: String = trimmed.chars().take(keep).collect();
+    format!("{head}…")
+}
+
+/// 按行优先保留 `stderr` 末尾关键报错，避免从头部硬截断丢失真正退出原因。
+fn truncate_stderr_tail(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+
+    const OMITTED_PREFIX: &str = "…（前文已省略）\n";
+    let budget = max_chars.saturating_sub(OMITTED_PREFIX.chars().count());
+
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used_chars = 0usize;
+    for line in trimmed.lines().rev() {
+        let line_chars = line.chars().count();
+        let sep = usize::from(!kept.is_empty());
+        if used_chars + sep + line_chars <= budget {
+            kept.push(line);
+            used_chars += sep + line_chars;
+        } else {
+            break;
+        }
+    }
+
+    if !kept.is_empty() {
+        kept.reverse();
+        return format!("{OMITTED_PREFIX}{}", kept.join("\n"));
+    }
+
+    let last_line = trimmed.lines().next_back().unwrap_or(trimmed);
+    let keep_len = max_chars.saturating_sub(1);
+    let chars: Vec<char> = last_line.chars().collect();
+    let start = chars.len().saturating_sub(keep_len);
+    let tail: String = chars[start..].iter().collect();
+    format!("…{tail}")
+}
+
 /// 格式化不可恢复的无损合并失败报告（不产生残损成品，明确指出疑似损坏分段与时间点）。
 #[must_use]
 pub fn format_merge_failure_report(
@@ -386,16 +546,19 @@ pub fn format_merge_failure_report(
         _ => String::new(),
     };
 
-    let safe_reason = escape_html(&redact_secrets(reason));
+    let bounded_reason = truncate_reason_text(&redact_secrets(reason), MAX_FAILURE_REASON_CHARS);
+    let safe_reason = escape_html(&bounded_reason);
+
+    // 预留固定模板、阶段名、分段名、时间点及原因文本开销，确保整条消息始终低于 Telegram 4096 字符上限
+    let fixed_overhead = 180usize
+        + stage_name.chars().count()
+        + suspected_segment.map_or(0, |s| s.chars().count())
+        + bounded_reason.chars().count();
+    let stderr_budget =
+        MAX_FAILURE_STDERR_CHARS.min(MAX_FAILURE_REPORT_TEXT_CHARS.saturating_sub(fixed_overhead));
+
     let safe_stderr = redact_secrets(stderr_summary);
-    let mut short_stderr = String::new();
-    for (idx, ch) in safe_stderr.chars().enumerate() {
-        if idx >= 450 {
-            short_stderr.push('…');
-            break;
-        }
-        short_stderr.push(ch);
-    }
+    let short_stderr = truncate_stderr_tail(&safe_stderr, stderr_budget);
 
     let stderr_block = if short_stderr.trim().is_empty() {
         String::new()
@@ -571,5 +734,56 @@ mod tests {
         assert!(!details.size_ok);
         let formatted = format_merge_check(&details);
         assert!(formatted.contains("辅助提示"));
+    }
+
+    #[test]
+    fn test_failure_report_preserves_full_stderr_up_to_budget_and_keeps_tail_on_overflow() {
+        let medium_stderr = "line A\n".repeat(100); // ~700 chars > old 450 limit
+        let report_medium = format_merge_failure_report(
+            "阶段 2",
+            Some("#2 test.flv"),
+            Some(5698.0),
+            "详细原因",
+            &medium_stderr,
+        );
+        assert!(report_medium.contains("line A"));
+        assert!(!report_medium.contains("前文已省略"));
+
+        let mut long_lines = Vec::new();
+        for idx in 0..80 {
+            long_lines.push(format!("[flv] warning line #{idx:02} padding_text_1234567890"));
+        }
+        long_lines.push("[mpegts] FINAL FATAL ERROR: invalid bitstream".to_string());
+        let long_stderr = long_lines.join("\n");
+
+        let report_long = format_merge_failure_report(
+            "阶段 2",
+            Some("#2 test.flv"),
+            Some(5698.0),
+            "详细原因",
+            &long_stderr,
+        );
+        assert!(report_long.contains("前文已省略"));
+        assert!(report_long.contains("FINAL FATAL ERROR: invalid bitstream"));
+
+        // 构造超长多阶段 reason + 超长 stderr，确保总长度严格受 Telegram 上限约束
+        let mut huge_reason = String::from("分段 #20 无损修复失败（FFmpeg 退出码非零）");
+        for idx in 1..=50 {
+            huge_reason.push_str(&format!(
+                "\n• 阶段 2B 分段 #{idx} 容错重封装：输出 TS 时长不足：实际 00:10:00 / 期望 01:00:00"
+            ));
+        }
+        let report_bounded = format_merge_failure_report(
+            "阶段 2 无损重封装与完整性校验",
+            Some("#20 very_long_segment_filename_example.flv"),
+            Some(5698.0),
+            &huge_reason,
+            &long_stderr,
+        );
+        assert!(report_bounded.chars().count() < 4096);
+        assert!(report_bounded.contains("分段 #20 无损修复失败"));
+        assert!(report_bounded.contains("中间阶段记录已省略"));
+        assert!(report_bounded.contains("分段 #50"));
+        assert!(report_bounded.contains("FINAL FATAL ERROR: invalid bitstream"));
     }
 }
